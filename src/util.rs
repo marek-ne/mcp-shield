@@ -6,6 +6,10 @@ use std::path::PathBuf;
 pub const VAULT_PREFIX: &str = "mcp-shield://keychain/";
 /// Service name used for all OS Keychain entries.
 pub const KEYCHAIN_SERVICE: &str = "mcp-shield";
+/// Windows process-creation flag: start a console helper without showing a
+/// console window (the shim itself usually runs without one).
+#[cfg(windows)]
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Base directory for mcp-shield state (audit log, policy, vault, wrap-state).
 /// Overridable via MCP_SHIELD_HOME (used by tests and CI).
@@ -28,6 +32,40 @@ pub fn default_policy_path() -> PathBuf {
 
 pub fn wrap_state_path() -> PathBuf {
     shield_home().join("wrap-state.json")
+}
+
+/// Make untrusted text (tool names, arguments, rule details: all of it can be
+/// chosen by the agent being governed) safe to show a human.
+///
+/// Control characters are replaced so they cannot overwrite or clear what is
+/// already on screen, or forge extra lines in a terminal, dialog or
+/// notification, and
+/// Unicode bidirectional overrides are dropped so text cannot be displayed in
+/// a different order than it is written. With `keep_newlines`, `\n` survives
+/// (for multi-line argument views); the result is capped at `max_chars`.
+pub fn display_safe(s: &str, max_chars: usize, keep_newlines: bool) -> String {
+    let mut out = String::with_capacity(s.len().min(max_chars * 2));
+    let mut count = 0usize;
+    for c in s.chars() {
+        if count >= max_chars {
+            out.push('…');
+            break;
+        }
+        let mapped = match c {
+            '\n' if keep_newlines => Some('\n'),
+            '\n' | '\r' | '\t' => Some(' '),
+            '\u{1b}' => Some('␛'),
+            // Bidi embeddings/overrides/isolates and zero-width joiners.
+            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200b}'..='\u{200f}' => None,
+            c if c.is_control() => Some('\u{fffd}'),
+            c => Some(c),
+        };
+        if let Some(m) = mapped {
+            out.push(m);
+            count += 1;
+        }
+    }
+    out
 }
 
 /// Convert a glob (`*`, `?`, `**`) into an anchored regex string.
@@ -320,6 +358,24 @@ pub fn set_private_file(path: &std::path::Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_safe_neutralises_control_and_bidi_text() {
+        // Terminal escape + carriage return: cannot clear or overwrite a line.
+        let s = display_safe("ok\u{1b}[2K\rFAKE", 100, false);
+        assert!(!s.contains('\u{1b}') && !s.contains('\r'));
+        assert_eq!(s, "ok␛[2K FAKE");
+        // Right-to-left override: text is shown in the order it is written.
+        assert_eq!(display_safe("a\u{202e}b\u{200b}c", 100, false), "abc");
+        // Newlines survive only when asked for.
+        assert_eq!(display_safe("a\nb\tc", 100, false), "a b c");
+        assert_eq!(display_safe("a\nb", 100, true), "a\nb");
+        // Other control characters are replaced, not passed through.
+        assert_eq!(display_safe("a\u{7}b", 100, false), "a\u{fffd}b");
+        // Capped, with a visible marker.
+        assert_eq!(display_safe("abcdef", 3, false), "abc…");
+        assert_eq!(display_safe("abc", 3, false), "abc");
+    }
 
     #[test]
     fn glob_matching() {

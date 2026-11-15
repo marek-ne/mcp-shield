@@ -231,29 +231,71 @@ fn is_shimmed(command: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Serialize)]
-struct ServerFinding {
-    origin: String,
-    config_path: String,
-    server: String,
-    shimmed: bool,
-    secrets: Vec<SecretFinding>,
+pub struct ServerFinding {
+    pub origin: String,
+    pub config_path: String,
+    pub server: String,
+    pub shimmed: bool,
+    pub secrets: Vec<SecretFinding>,
 }
 
 #[derive(Debug, Serialize)]
-struct SecretFinding {
-    location: String, // "env:KEY" or "args[2]"
-    kind: String,
-    preview: String,
+pub struct SecretFinding {
+    pub location: String, // "env:KEY" or "args[2]"
+    pub kind: String,
+    pub preview: String,
 }
 
 #[derive(Debug, Serialize)]
-struct AuditReport {
-    grade: String, // CRITICAL | WARN | PASS
-    configs_scanned: usize,
-    servers_found: usize,
-    plaintext_secret_count: usize,
-    unshimmed_count: usize,
-    findings: Vec<ServerFinding>,
+pub struct AuditReport {
+    pub grade: String, // CRITICAL | WARN | PASS
+    pub configs_scanned: usize,
+    pub servers_found: usize,
+    pub plaintext_secret_count: usize,
+    pub unshimmed_count: usize,
+    pub findings: Vec<ServerFinding>,
+}
+
+/// Human-readable client name and scope for a discovery origin such as
+/// `claude-code-global` or `vscode-workspace` (used by the dashboard and the
+/// HTML report; the origin ids themselves stay stable for JSON consumers).
+pub fn client_label(origin: &str) -> (String, &'static str) {
+    let (base, backup) = match origin.strip_suffix("-backup") {
+        Some(b) => (b, true),
+        None => (origin, false),
+    };
+    let (stem, scope) = if let Some(s) = base
+        .strip_suffix("-global")
+        .or_else(|| base.strip_suffix("-user"))
+    {
+        (s, "all projects")
+    } else if let Some(s) = base
+        .strip_suffix("-workspace")
+        .or_else(|| base.strip_suffix("-project"))
+    {
+        (s, "this folder")
+    } else {
+        (base, "all projects")
+    };
+    let name = match stem {
+        "vscode" => "VS Code".to_string(),
+        "jetbrains" => "JetBrains".to_string(),
+        "muse" => "Muse Code".to_string(),
+        "antigravity" => "Antigravity / Gemini".to_string(),
+        other => other
+            .split('-')
+            .filter(|w| !w.is_empty())
+            .map(|w| {
+                let mut c = w.chars();
+                match c.next() {
+                    Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+                    None => String::new(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+    };
+    (name, if backup { "backup file" } else { scope })
 }
 
 fn preview(value: &str) -> String {
@@ -266,7 +308,9 @@ fn preview(value: &str) -> String {
     p
 }
 
-pub fn run_audit(json_output: bool, fail_on_critical: bool) -> Result<i32> {
+/// Scan every known config location and grade the workstation. Pure data, no
+/// output: `audit`, `audit --html` and the dashboard all render this report.
+pub fn collect_audit() -> Result<AuditReport> {
     let locations = known_locations("all")?;
     let mut report = AuditReport {
         grade: "PASS".to_string(),
@@ -447,6 +491,18 @@ pub fn run_audit(json_output: bool, fail_on_critical: bool) -> Result<i32> {
     } else {
         "PASS".to_string()
     };
+    Ok(report)
+}
+
+pub fn run_audit(json_output: bool, fail_on_critical: bool, html: Option<&Path>) -> Result<i32> {
+    let report = collect_audit()?;
+
+    if let Some(path) = html {
+        fs::write(path, crate::report::audit_html(&report))
+            .with_context(|| format!("cannot write HTML report {}", path.display()))?;
+        // stderr: `--json --html` must keep stdout machine-readable.
+        eprintln!("HTML report written to {}", path.display());
+    }
 
     if json_output {
         println!("{}", serde_json::to_string_pretty(&report)?);

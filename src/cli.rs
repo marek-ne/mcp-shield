@@ -15,8 +15,10 @@ use clap::{Parser, Subcommand};
                   redact leaked secrets before they reach the LLM, and write tamper-evident audit logs."
 )]
 pub struct Cli {
+    /// With no subcommand, an interactive launch (double-click, or a bare
+    /// `mcp-shield` in a terminal) opens the dashboard.
     #[command(subcommand)]
-    pub command: Commands,
+    pub command: Option<Commands>,
 }
 
 #[derive(Subcommand)]
@@ -29,6 +31,18 @@ pub enum Commands {
         /// Exit 1 when the grade is CRITICAL (for CI/MDM gating)
         #[arg(long)]
         fail_on_critical: bool,
+        /// Also write a self-contained HTML report to this file
+        #[arg(long, value_name = "FILE")]
+        html: Option<PathBuf>,
+    },
+    /// Open a local, read-only status page (protection, activity, health)
+    Dashboard {
+        /// Print the address but do not open a browser
+        #[arg(long)]
+        no_open: bool,
+        /// Port on 127.0.0.1 (default: a free port chosen by the OS)
+        #[arg(long, default_value_t = 0)]
+        port: u16,
     },
     /// Human-readable summary of shim activity (decisions, blocks, redactions)
     Log {

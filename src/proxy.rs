@@ -500,6 +500,9 @@ pub async fn run(
                 if is_call {
                     let resp = tool_error_response(&id, &violation, &reason);
                     write_host_line(&host_stdout, &resp).await;
+                    // After the denial is on the wire: tell the person at the
+                    // keyboard too (rate-limited, never waited for).
+                    crate::notify::blocked(&server_name, &tool, &violation);
                 }
                 // Notifications have no id: the denial is the drop itself.
             }
@@ -513,13 +516,15 @@ pub async fn run(
                     write_host_line(&host_stdout, &resp).await;
                     continue;
                 }
-                let args = serde_json::to_string(&args).unwrap_or_default();
-                // Rule first: even if the argument preview is truncated, the
-                // human sees WHICH rule fired and the start of the payload.
-                let preview = format!("{reason} | args: {args}");
+                // The dialog shows the server, the tool, WHICH rule fired and
+                // the arguments as separate fields.
                 let outcome = hitl::ask(
-                    &tool,
-                    &preview,
+                    &hitl::Approval {
+                        server: &server_name,
+                        tool: &tool,
+                        reason: &reason,
+                        args: &args,
+                    },
                     Duration::from_secs(policy.hitl_timeout_secs),
                     policy.allow_headless_hitl_override,
                 )

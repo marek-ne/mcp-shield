@@ -1,0 +1,527 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>mcp-shield</title>
+<link rel="icon" href="data:,">
+<style nonce="__NONCE__">
+:root{--bg:#f6f7f9;--card:#fff;--ink:#16191d;--muted:#5d6672;--line:#e3e6ea;--soft:#f0f2f5;
+--ok:#16794a;--okbg:#e4f5ec;--warn:#8a5a00;--warnbg:#fdf1d6;--bad:#b3261e;--badbg:#fde8e6;
+--accent:#2f5bea;--accentbg:#e8edfd;--info:#6b3fc4;--infobg:#efe9fb}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1216;--card:#171b21;--ink:#e8ebef;--muted:#9aa4b1;--line:#272d36;--soft:#1e242c;
+--ok:#5fd39a;--okbg:#12301f;--warn:#f2c14e;--warnbg:#3a2c08;--bad:#ff8a80;--badbg:#3d1513;
+--accent:#8aa6ff;--accentbg:#1b2547;--info:#b99cf5;--infobg:#261a44}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+.wrap{max-width:1160px;margin:0 auto;padding:22px 20px 40px}
+header{display:flex;align-items:center;gap:10px;margin-bottom:18px}
+.logo{color:var(--accent);display:flex}
+.name{font-weight:650;font-size:18px}
+.ver{color:var(--muted);font-size:13px}
+.pill{margin-left:auto;display:inline-flex;align-items:center;gap:7px;padding:4px 12px;border-radius:999px;font-size:13px;font-weight:600;background:var(--soft);color:var(--muted)}
+.pill .dot{width:8px;height:8px;border-radius:50%;background:currentColor}
+.pill.live{background:var(--okbg);color:var(--ok)}
+.pill.off{background:var(--badbg);color:var(--bad)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px}
+.hero{display:flex;align-items:center;gap:18px;padding:20px 22px;flex-wrap:wrap}
+.hero .badge{font-weight:700;letter-spacing:.03em;padding:8px 16px;border-radius:999px;font-size:14px;white-space:nowrap;background:var(--soft);color:var(--muted)}
+.hero .txt{flex:1;min-width:240px}
+.hero h1{margin:0;font-size:20px}
+.hero p{margin:4px 0 0;color:var(--muted)}
+.hero.ok .badge{background:var(--okbg);color:var(--ok)}
+.hero.warn .badge{background:var(--warnbg);color:var(--warn)}
+.hero.bad .badge{background:var(--badbg);color:var(--bad)}
+.cmd{display:flex;align-items:center;gap:8px;background:var(--soft);border-radius:8px;padding:6px 6px 6px 12px}
+code,.mono{font:13px ui-monospace,SFMono-Regular,Consolas,monospace}
+button{font:inherit;font-size:13px;font-weight:600;color:var(--accent);background:var(--card);border:1px solid var(--line);border-radius:7px;padding:5px 12px;cursor:pointer}
+button:hover{border-color:var(--accent)}
+button:disabled{opacity:.55;cursor:default}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin:14px 0 18px}
+.tile{padding:14px 16px}
+.tile .n{font-size:28px;font-weight:650;line-height:1.15}
+.tile .l{font-size:13.5px}
+.tile .s{color:var(--muted);font-size:12.5px}
+.tile.bad .n{color:var(--bad)}
+.tile.warn .n{color:var(--warn)}
+.tile.info .n{color:var(--info)}
+.cols{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(0,1fr);gap:16px;align-items:start}
+@media (max-width:900px){.cols{grid-template-columns:minmax(0,1fr)}}
+.panel{padding:16px 18px;margin-bottom:16px}
+.panel h2{font-size:13px;margin:0 0 12px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);display:flex;align-items:center;gap:10px}
+.panel h2 .grow{flex:1}
+.muted{color:var(--muted)}
+.small{font-size:12.5px}
+.empty{color:var(--muted);padding:14px 2px}
+.chip{display:inline-block;padding:1px 9px;border-radius:999px;font-size:12px;font-weight:600;white-space:nowrap;background:var(--soft);color:var(--muted)}
+.c-protected,.c-approved{background:var(--okbg);color:var(--ok)}
+.c-ungoverned,.c-prompted,.c-alert{background:var(--warnbg);color:var(--warn)}
+.c-exposed,.c-blocked,.c-denied{background:var(--badbg);color:var(--bad)}
+.c-redaction{background:var(--infobg);color:var(--info)}
+.filters{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}
+.filters button{border-radius:999px;color:var(--muted);font-weight:500}
+.filters button.on{background:var(--accentbg);color:var(--accent);border-color:transparent;font-weight:600}
+.ev{border-top:1px solid var(--line)}
+.ev summary{display:grid;grid-template-columns:104px 124px minmax(0,1fr);gap:10px;align-items:baseline;padding:8px 2px;list-style:none;cursor:default}
+.ev summary::-webkit-details-marker{display:none}
+.ev.more summary{cursor:pointer}
+.ev.more summary:hover{background:var(--soft)}
+.ev .t{color:var(--muted);font-size:12.5px;white-space:nowrap}
+.ev .what{min-width:0;overflow-wrap:anywhere}
+.ev .srv{color:var(--muted)}
+.ev .rule{font-size:12px;color:var(--muted);margin-left:6px}
+.ev .detail{margin:0 2px 10px 250px;padding:8px 10px;background:var(--soft);border-radius:8px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:12.5px}
+@media (max-width:640px){.ev summary{grid-template-columns:1fr}.ev .detail{margin-left:2px}}
+.client{padding:10px 0;border-top:1px solid var(--line)}
+.client:first-of-type{border-top:0;padding-top:0}
+.client .head{font-weight:600}
+.client .path{color:var(--muted);font-size:12px;overflow-wrap:anywhere}
+.srvrow{display:flex;gap:8px;align-items:baseline;margin-top:6px}
+.srvrow .n{flex:1;min-width:0;overflow-wrap:anywhere}
+.client .why{color:var(--muted);font-size:12.5px;overflow-wrap:anywhere}
+.chart{display:flex;align-items:flex-end;gap:8px;height:120px;padding-top:18px}
+.chart .col{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;height:100%;position:relative}
+.chart .num{font-size:11.5px;color:var(--muted)}
+.chart .bar{width:100%;max-width:38px;display:flex;flex-direction:column;justify-content:flex-end;border-radius:5px 5px 0 0;overflow:hidden;background:var(--accentbg)}
+.chart .blk{background:var(--bad)}
+.chart .alw{background:var(--accent)}
+.days{display:flex;gap:8px;border-top:1px solid var(--line);padding-top:4px}
+.days span{flex:1;text-align:center;font-size:12px;color:var(--muted)}
+.legend{display:flex;gap:14px;font-size:12px;color:var(--muted);margin-top:8px}
+.legend i{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:5px}
+.legend .a{background:var(--accent)}.legend .b{background:var(--bad)}
+.rank{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 10px;margin-top:6px;font-size:13px}
+.rank .track{grid-column:1/3;height:4px;border-radius:2px;background:var(--soft);margin-bottom:6px}
+.rank .fill{height:4px;border-radius:2px;background:var(--bad)}
+.rank.info .fill{background:var(--info)}
+.scroll{max-height:560px;overflow-y:auto}
+.ev:first-child{border-top:0}
+.sub{font-size:12px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);margin:16px 0 4px}
+.check{display:grid;grid-template-columns:20px minmax(0,1fr);gap:2px 8px;padding:7px 0;border-top:1px solid var(--line)}
+.check:first-of-type{border-top:0}
+.check .ic{font-weight:700}
+.check.ok .ic{color:var(--ok)}.check.no .ic{color:var(--bad)}
+.check .d{grid-column:2;color:var(--muted);font-size:12.5px;overflow-wrap:anywhere}
+.sess{display:flex;gap:8px;align-items:baseline;padding:5px 0;font-size:13.5px}
+.sess .dot{width:8px;height:8px;border-radius:50%;background:var(--line);flex:none;align-self:center}
+.sess .dot.run{background:var(--ok)}
+.sess .n{flex:1;min-width:0;overflow-wrap:anywhere}
+footer{margin-top:8px;color:var(--muted);font-size:12.5px;overflow-wrap:anywhere}
+.gate{max-width:560px;margin:80px auto;padding:26px 28px;text-align:center}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <span class="logo"><svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true"><path fill="currentColor" d="M12 2 20 5v6c0 5-3.4 9.4-8 11-4.6-1.6-8-6-8-11V5l8-3Zm-1.2 13.4 5.3-5.3-1.4-1.4-3.9 3.9-1.8-1.8-1.4 1.4 3.2 3.2Z"/></svg></span>
+    <span class="name">mcp-shield</span>
+    <span class="ver">v__VERSION__</span>
+    <span class="pill" id="conn"><span class="dot"></span><span id="connText">Connecting</span></span>
+  </header>
+
+  <div class="card gate" id="gate" hidden>
+    <h1 id="gateTitle">This page needs its access link</h1>
+    <p class="muted" id="gateText">Run <code>mcp-shield dashboard</code> and open the address it prints. The link carries a one-time key, so other programs and websites cannot read this page.</p>
+  </div>
+
+  <main id="main" hidden>
+    <section class="card hero" id="hero">
+      <span class="badge" id="heroBadge">…</span>
+      <div class="txt"><h1 id="heroTitle">Checking this machine</h1><p id="heroText"></p></div>
+      <div class="cmd" id="heroCmd" hidden><code id="heroCmdText"></code><button type="button" id="heroCopy">Copy</button></div>
+    </section>
+
+    <section class="tiles" id="tiles"></section>
+
+    <div class="cols">
+      <div>
+        <section class="card panel">
+          <h2><span class="grow">Activity</span><span class="small" id="evCount"></span></h2>
+          <div class="filters" id="filters"></div>
+          <div class="scroll" id="events"></div>
+        </section>
+        <section class="card panel" id="healthPanel">
+          <h2><span class="grow">Health</span><button type="button" id="recheck">Re-check</button></h2>
+          <div id="health"></div>
+        </section>
+      </div>
+      <div>
+        <section class="card panel">
+          <h2>AI clients on this machine</h2>
+          <div id="clients"></div>
+        </section>
+        <section class="card panel">
+          <h2>Last 7 days</h2>
+          <div id="chart"></div>
+        </section>
+      </div>
+    </div>
+    <footer id="foot"></footer>
+  </main>
+</div>
+
+<script nonce="__NONCE__">
+(() => {
+  'use strict';
+  const $ = (id) => document.getElementById(id);
+
+  // Every value from the server is inserted as text. Tool names, arguments
+  // and rule details are chosen by the agent being governed, so nothing here
+  // ever parses them as markup.
+  function h(tag, cls, text) {
+    const el = document.createElement(tag);
+    if (cls) el.className = cls;
+    if (text !== undefined && text !== null) el.textContent = String(text);
+    for (let i = 3; i < arguments.length; i++) if (arguments[i]) el.appendChild(arguments[i]);
+    return el;
+  }
+  const num = (n) => Number(n || 0).toLocaleString();
+  const plural = (n, one, many) => num(n) + ' ' + (Number(n) === 1 ? one : many);
+
+  // The key arrives in the link, moves to this tab's session storage, and is
+  // removed from the address bar so it is not left in history or screenshots.
+  let token = new URLSearchParams(location.search).get('t');
+  try {
+    if (token) {
+      sessionStorage.setItem('shield-token', token);
+      history.replaceState(null, '', location.pathname);
+    } else {
+      token = sessionStorage.getItem('shield-token');
+    }
+  } catch (e) { /* storage unavailable: keep the in-memory copy */ }
+
+  function gate(title, text) {
+    $('main').hidden = true;
+    $('gate').hidden = false;
+    if (title) $('gateTitle').textContent = title;
+    if (text) $('gateText').textContent = text;
+  }
+  function conn(kind, label) {
+    $('conn').className = 'pill' + (kind ? ' ' + kind : '');
+    $('connText').textContent = label;
+  }
+
+  const seen = {};
+  function changed(name, value) {
+    const key = JSON.stringify(value === undefined ? null : value);
+    if (seen[name] === key) return false;
+    seen[name] = key;
+    return true;
+  }
+
+  function when(ts) {
+    const d = new Date(ts);
+    if (isNaN(d)) return '';
+    const time = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    if (d.toDateString() === new Date().toDateString()) return time;
+    return d.toLocaleDateString([], { month: 'short', day: 'numeric' }) + ' ' + time;
+  }
+
+  async function copy(text, button) {
+    const old = button.textContent;
+    try {
+      await navigator.clipboard.writeText(text);
+      button.textContent = 'Copied';
+    } catch (e) {
+      button.textContent = 'Select and copy';
+    }
+    setTimeout(() => { button.textContent = old; }, 1600);
+  }
+
+  // ---- protection ---------------------------------------------------------
+  const FIX = 'mcp-shield wrap --target all';
+  $('heroCopy').addEventListener('click', () => copy($('heroCmdText').textContent, $('heroCopy')));
+
+  function renderHero(p, health) {
+    if (!changed('hero', [p && p.grade, p && p.servers_found, p && p.plaintext_secrets, p && p.unshimmed, p && p.error, health && health.healthy])) return;
+    let cls = '', badge = '…', title = 'Checking this machine', text = '', cmd = '';
+    if (p && p.error) {
+      cls = 'warn'; badge = 'UNKNOWN'; title = 'Could not read the client configuration'; text = p.error;
+    } else if (p && p.grade === 'CRITICAL') {
+      cls = 'bad'; badge = 'AT RISK'; title = 'Credentials are stored in plain text';
+      text = plural(p.plaintext_secrets, 'API key or password is', 'API keys or passwords are') +
+        ' readable by any program on this machine. Move them into the system credential store:';
+      cmd = FIX;
+    } else if (p && p.grade === 'WARN') {
+      cls = 'warn'; badge = 'PARTLY PROTECTED'; title = 'Some MCP servers run without protection';
+      text = plural(p.unshimmed, 'server starts', 'servers start') + ' without policy checks or an audit trail. Route them through mcp-shield:';
+      cmd = FIX;
+    } else if (p && !p.servers_found) {
+      badge = 'NOTHING TO PROTECT'; title = 'No MCP servers found';
+      text = 'No AI client on this machine has an MCP server configured yet. This page updates by itself when one is added.';
+    } else if (p && health && health.healthy === false) {
+      cls = 'warn'; badge = 'NEEDS ATTENTION'; title = 'Servers are protected, but a health check failed';
+      text = 'See the Health panel for the check that needs attention.';
+    } else if (p) {
+      cls = 'ok'; badge = 'PROTECTED'; title = 'Every MCP server is protected';
+      text = plural(p.servers_found, 'server starts', 'servers start') + ' through mcp-shield: policy checks, secret redaction and an audit trail are active.';
+    }
+    $('hero').className = 'card hero' + (cls ? ' ' + cls : '');
+    $('heroBadge').textContent = badge;
+    $('heroTitle').textContent = title;
+    $('heroText').textContent = text;
+    $('heroCmd').hidden = !cmd;
+    $('heroCmdText').textContent = cmd;
+  }
+
+  function renderClients(p) {
+    if (!changed('clients', p && p.clients)) return;
+    const box = $('clients');
+    box.replaceChildren();
+    const clients = (p && p.clients) || [];
+    if (!clients.length) {
+      box.appendChild(h('div', 'empty', 'No MCP configuration files were found in the standard locations.'));
+      return;
+    }
+    for (const c of clients) {
+      const el = h('div', 'client');
+      el.appendChild(h('div', 'head', c.client, null));
+      el.firstChild.appendChild(h('span', 'muted small', '  ' + c.scope));
+      el.appendChild(h('div', 'path mono', c.config_path));
+      for (const s of c.servers || []) {
+        const row = h('div', 'srvrow');
+        row.appendChild(h('span', 'n', s.name));
+        row.appendChild(h('span', 'chip c-' + s.status, s.label));
+        el.appendChild(row);
+        if (s.secrets && s.secrets.length) {
+          const where = s.secrets.map((x) => x.location + ' (' + x.kind + ')').join(', ');
+          el.appendChild(h('div', 'why', 'In plain text: ' + where));
+        }
+      }
+      box.appendChild(el);
+    }
+  }
+
+  // ---- numbers ------------------------------------------------------------
+  function renderTiles(a) {
+    if (!changed('tiles', [a.today, a.total])) return;
+    const t = a.today || {}, all = a.total || {};
+    const defs = [
+      ['', t.calls, all.calls, 'Tool calls checked'],
+      [t.blocked ? 'bad' : '', t.blocked, all.blocked, 'Blocked'],
+      [t.prompted ? 'warn' : '', t.prompted, all.prompted, 'Approval requests'],
+      [t.redactions ? 'info' : '', t.redactions, all.redactions, 'Secrets kept from the model'],
+      [t.alerts ? 'warn' : '', t.alerts, all.alerts, 'Server alerts'],
+    ];
+    const box = $('tiles');
+    box.replaceChildren();
+    for (const d of defs) {
+      const tile = h('div', 'card tile' + (d[0] ? ' ' + d[0] : ''));
+      tile.appendChild(h('div', 'n', num(d[1])));
+      tile.appendChild(h('div', 'l', d[3]));
+      tile.appendChild(h('div', 's', 'today · ' + num(d[2]) + ' in total'));
+      box.appendChild(tile);
+    }
+  }
+
+  function renderChart(a) {
+    if (!changed('chart', [a.days, a.top_rules, a.secret_kinds, a.sessions])) return;
+    const box = $('chart');
+    box.replaceChildren();
+    const days = a.days || [];
+    const max = Math.max(1, ...days.map((d) => d.calls));
+    const chart = h('div', 'chart');
+    const labels = h('div', 'days');
+    for (const d of days) {
+      const col = h('div', 'col');
+      col.title = d.date + ': ' + plural(d.calls, 'call', 'calls') + ', ' + num(d.blocked) + ' blocked';
+      col.appendChild(h('div', 'num', d.calls ? num(d.calls) : ''));
+      const bar = h('div', 'bar');
+      bar.style.height = d.calls ? Math.max(3, Math.round((d.calls / max) * 84)) + 'px' : '0';
+      const blk = h('div', 'blk');
+      blk.style.flex = String(d.blocked);
+      const alw = h('div', 'alw');
+      alw.style.flex = String(Math.max(0, d.calls - d.blocked));
+      bar.appendChild(blk);
+      bar.appendChild(alw);
+      col.appendChild(bar);
+      chart.appendChild(col);
+      labels.appendChild(h('span', '', d.label));
+    }
+    box.appendChild(chart);
+    box.appendChild(labels);
+    const legend = h('div', 'legend');
+    legend.appendChild(h('span', '', 'Allowed'));
+    legend.firstChild.prepend(h('i', 'a'));
+    legend.appendChild(h('span', '', 'Blocked'));
+    legend.lastChild.prepend(h('i', 'b'));
+    box.appendChild(legend);
+
+    const rank = (title, items, tone) => {
+      if (!items || !items.length) return;
+      box.appendChild(h('div', 'sub', title));
+      const top = Math.max(1, items[0].count);
+      const list = h('div', 'rank' + (tone ? ' ' + tone : ''));
+      for (const it of items) {
+        list.appendChild(h('span', 'mono', it.name));
+        list.appendChild(h('span', 'muted', num(it.count)));
+        const fill = h('div', 'fill');
+        fill.style.width = Math.max(2, Math.round((it.count / top) * 100)) + '%';
+        list.appendChild(h('div', 'track', null, fill));
+      }
+      box.appendChild(list);
+    };
+    rank('Most common block reasons', a.top_rules);
+    rank('Kinds of secrets redacted', a.secret_kinds, 'info');
+
+    if (a.sessions && a.sessions.length) {
+      box.appendChild(h('div', 'sub', 'Recent sessions'));
+      for (const s of a.sessions) {
+        const row = h('div', 'sess');
+        const dot = h('span', 'dot' + (s.running ? ' run' : ''));
+        dot.title = s.running ? 'Running' : 'Ended';
+        row.appendChild(dot);
+        row.appendChild(h('span', 'n', s.server || '(unnamed)'));
+        row.appendChild(h('span', 'muted small', when(s.started) + ' · ' + plural(s.calls, 'call', 'calls') + (s.blocked ? ', ' + num(s.blocked) + ' blocked' : '')));
+        box.appendChild(row);
+      }
+    }
+  }
+
+  // ---- activity -----------------------------------------------------------
+  const LABEL = { allowed: 'Allowed', blocked: 'Blocked', prompted: 'Approval asked', approved: 'Approved', denied: 'Denied', redaction: 'Secret redacted', alert: 'Alert', session: 'Session' };
+  const FILTERS = [
+    ['important', 'Important', (e) => e.category !== 'allowed' && e.category !== 'session'],
+    ['blocked', 'Blocked', (e) => e.category === 'blocked' || e.category === 'denied'],
+    ['approvals', 'Approvals', (e) => e.category === 'prompted' || e.category === 'approved' || e.category === 'denied'],
+    ['secrets', 'Secrets', (e) => e.category === 'redaction'],
+    ['alerts', 'Alerts', (e) => e.category === 'alert'],
+    ['all', 'Everything', () => true],
+  ];
+  let filter = 'important';
+  let lastActivity = null;
+  const open = new Set();
+
+  for (const f of FILTERS) {
+    const b = h('button', f[0] === filter ? 'on' : '', f[1]);
+    b.type = 'button';
+    b.addEventListener('click', () => {
+      filter = f[0];
+      for (const x of $('filters').children) x.className = x === b ? 'on' : '';
+      delete seen.events;
+      if (lastActivity) renderEvents(lastActivity);
+    });
+    $('filters').appendChild(b);
+  }
+
+  function renderEvents(a) {
+    lastActivity = a;
+    if (!changed('events', [filter, a.events, a.has_log])) return;
+    const box = $('events');
+    box.replaceChildren();
+    const test = FILTERS.find((f) => f[0] === filter)[2];
+    const all = a.events || [];
+    const list = all.filter(test).slice(0, 150);
+    $('evCount').textContent = list.length ? 'newest first' : '';
+    if (!list.length) {
+      box.appendChild(h('div', 'empty', !a.has_log
+        ? 'No activity recorded yet. Events appear here as soon as an AI client uses a protected MCP server.'
+        : (filter === 'important' ? 'Nothing blocked, redacted or flagged in the recent history.' : 'Nothing of this kind in the recent history.')));
+      return;
+    }
+    for (const e of list) {
+      const row = h('details', 'ev' + (e.detail ? ' more' : ''));
+      const sum = h('summary');
+      sum.appendChild(h('span', 't', when(e.ts)));
+      sum.appendChild(h('span', '', null, h('span', 'chip c-' + e.category, LABEL[e.category] || e.category)));
+      const what = h('span', 'what');
+      if (e.server) what.appendChild(h('span', 'srv', e.server + ' · '));
+      what.appendChild(h('span', e.category === 'session' || e.category === 'alert' || e.category === 'redaction' ? '' : 'mono', e.title || '(no tool name)'));
+      if (e.rule) what.appendChild(h('span', 'rule mono', e.rule));
+      sum.appendChild(what);
+      row.appendChild(sum);
+      if (e.detail) {
+        row.appendChild(h('div', 'detail mono', e.detail));
+        row.open = open.has(e.seq);
+        row.addEventListener('toggle', () => { if (row.open) open.add(e.seq); else open.delete(e.seq); });
+      } else {
+        sum.addEventListener('click', (ev) => ev.preventDefault());
+      }
+      box.appendChild(row);
+    }
+  }
+
+  // ---- health -------------------------------------------------------------
+  function renderHealth(health) {
+    if (!changed('health', health)) return;
+    const box = $('health');
+    box.replaceChildren();
+    if (!health) {
+      box.appendChild(h('div', 'empty', 'Running checks…'));
+      return;
+    }
+    for (const c of health.checks || []) {
+      const row = h('div', 'check ' + (c.ok ? 'ok' : 'no'));
+      row.appendChild(h('span', 'ic', c.ok ? '✓' : '✕'));
+      row.appendChild(h('span', '', c.name));
+      if (c.detail) row.appendChild(h('span', 'd', c.detail));
+      box.appendChild(row);
+    }
+  }
+
+  function render(s) {
+    $('gate').hidden = true;
+    $('main').hidden = false;
+    renderHero(s.protection, s.health);
+    renderClients(s.protection);
+    renderTiles(s.activity || {});
+    renderChart(s.activity || {});
+    renderEvents(s.activity || {});
+    renderHealth(s.health);
+    if (changed('foot', s.paths)) {
+      $('foot').textContent = 'Read-only view. Nothing on this page can change the policy or approve a tool call. ' +
+        'Audit log: ' + ((s.paths && s.paths.audit_log) || '');
+    }
+  }
+
+  // ---- polling ------------------------------------------------------------
+  let failures = 0;
+  let recheck = false;
+  let timer = null;
+  let busy = false;
+
+  async function load() {
+    if (busy) return; // one request at a time; a pending re-check rides the next one
+    busy = true;
+    clearTimeout(timer);
+    const again = recheck;
+    recheck = false;
+    try {
+      const r = await fetch('/api/state' + (again ? '?recheck=1' : ''), { headers: { 'X-Shield-Token': token }, cache: 'no-store' });
+      if (r.status === 403) {
+        conn('off', 'Link expired');
+        gate('This link is no longer valid', 'Each run of the dashboard has its own key. Run mcp-shield dashboard again and open the new address.');
+        return;
+      }
+      if (!r.ok) throw new Error('status ' + r.status);
+      const state = await r.json();
+      failures = 0;
+      conn('live', 'Live');
+      render(state);
+    } catch (e) {
+      failures++;
+      if (failures >= 2) conn('off', 'Dashboard stopped');
+    }
+    if (again) $('recheck').disabled = false;
+    busy = false;
+    timer = setTimeout(load, recheck ? 0 : failures >= 2 ? 5000 : 2000);
+  }
+
+  $('recheck').addEventListener('click', () => {
+    $('recheck').disabled = true;
+    recheck = true;
+    load();
+  });
+
+  if (!token) {
+    conn('off', 'No access key');
+    gate();
+  } else {
+    load();
+  }
+})();
+</script>
+</body>
+</html>

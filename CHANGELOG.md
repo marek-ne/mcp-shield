@@ -4,6 +4,35 @@ All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 versioning follows [SemVer](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- `mcp-shield dashboard [--no-open] [--port <n>]` - a local status page:
+  protection per AI client, today's numbers, live activity with the rule
+  behind every block, a 7-day chart and the `doctor` checks. Read-only by
+  design: loopback only, random port, one-time key, `GET` only, `Host` and
+  `Origin` checked, no endpoint that approves, edits policy or unwraps. Not a
+  background service: it stops on Ctrl-C or after 10 minutes without a viewer.
+- Running `mcp-shield` with no arguments from a terminal (or double-clicking
+  it) opens the dashboard. Without a terminal it prints help and exits 2.
+- `mcp-shield audit --html <file>` - the audit as one self-contained HTML
+  file. Lists where credentials are stored, never their values or previews.
+- Desktop notification when a tool call is blocked (Windows toast, macOS
+  notification, `notify-send` on Linux). At most one every 15 s; off with
+  `MCP_SHIELD_NOTIFY=off` and in headless `MCP_SHIELD_HITL` modes.
+
+### Changed
+
+- Approval dialog on Windows is now a proper window instead of a message box:
+  server, tool, the rule that fired and indented arguments as separate fields,
+  a visible countdown, Deny as the default button, and "Allow once" inactive
+  for the first second so a stray Enter or click cannot approve.
+- macOS and Linux approval dialogs show the same fields as labelled lines; the
+  Linux text is markup-escaped.
+- Text shown to a human (dialog, notification, dashboard, HTML report) has
+  control characters, terminal escapes and bidirectional overrides removed.
+
 ## [0.3.4] - 2026-11-15
 
 First-impression and fleet-polish release (product review).

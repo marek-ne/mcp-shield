@@ -927,3 +927,244 @@ fn policy_sig_deletion_fails_closed_when_modified() {
     s3.finish();
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// `audit --html` writes a shareable report: findings yes, secret values no,
+/// and `--json` output stays machine-readable alongside it.
+#[test]
+fn audit_html_report_lists_findings_without_secret_values() {
+    let home = temp_home("audit-html");
+    let cfg_dir = home.join(".kimi-code");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let secret = "ghp_htmlreport0123456789abcdef0123456789ab";
+    std::fs::write(
+        cfg_dir.join("mcp.json"),
+        serde_json::to_string_pretty(&json!({
+            "mcpServers": {
+                "git<b>hub": {
+                    "command": "npx",
+                    "args": ["-y", "@modelcontextprotocol/server-github"],
+                    "env": {"GITHUB_TOKEN": secret}
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let report = home.join("report.html");
+    let out = Command::new(exe())
+        .args(["audit", "--json", "--html"])
+        .arg(&report)
+        .env("MCP_SHIELD_HOME", home.join("shield"))
+        .env("MCP_SHIELD_CONFIG_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let parsed: Value = serde_json::from_slice(&out.stdout).expect("--json stdout stays pure JSON");
+    assert_eq!(parsed["grade"], "CRITICAL");
+
+    let html = std::fs::read_to_string(&report).expect("report written");
+    assert!(html.starts_with("<!doctype html>"));
+    assert!(html.contains("CRITICAL"));
+    assert!(html.contains("env:GITHUB_TOKEN"));
+    assert!(html.contains("git&lt;b&gt;hub"), "server name is escaped");
+    assert!(!html.contains("git<b>hub"));
+    assert!(
+        !html.contains(secret) && !html.contains(&secret[..8]),
+        "a shareable report must not carry secret values or previews"
+    );
+    assert!(!html.contains("<script"), "report is static");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+struct KillOnDrop(Child);
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// One raw HTTP exchange: `(status code, headers, body)`.
+fn http(port: u16, request: &str) -> (u16, String, String) {
+    use std::io::Read;
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    let raw = String::from_utf8_lossy(&raw).to_string();
+    let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((raw.as_str(), ""));
+    let status = head
+        .split(' ')
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    (status, head.to_string(), body.to_string())
+}
+
+/// The dashboard is a read-only, token-gated, loopback-only view.
+#[test]
+fn dashboard_is_read_only_and_token_gated() {
+    let home = temp_home("dashboard");
+    let cfg_home = home.join("cfg");
+    let cfg_dir = cfg_home.join(".kimi-code");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let secret = "ghp_dashboard0123456789abcdef0123456789abc";
+    std::fs::write(
+        cfg_dir.join("mcp.json"),
+        serde_json::to_string_pretty(&json!({
+            "mcpServers": {
+                "github": {
+                    "command": "npx",
+                    "args": ["-y", "@modelcontextprotocol/server-github"],
+                    "env": {"GITHUB_TOKEN": secret}
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Real activity: one allowed request and one blocked call.
+    let shield_home = home.join("shield");
+    std::fs::create_dir_all(&shield_home).unwrap();
+    let mut s = ShimSession::start_with_home(shield_home.clone(), "auto-deny");
+    s.request(
+        "initialize",
+        json!({"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}),
+    );
+    let blocked = s.request(
+        "tools/call",
+        tool_call("run_sql", json!({"query": "DROP TABLE users"})),
+    );
+    assert!(is_tool_error(&blocked));
+    s.finish();
+
+    let mut child = Command::new(exe())
+        .args(["dashboard", "--no-open"])
+        .env("MCP_SHIELD_HOME", &shield_home)
+        .env("MCP_SHIELD_CONFIG_HOME", &cfg_home)
+        .env("MCP_SHIELD_HITL", "auto-deny")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn dashboard");
+    let stdout = child.stdout.take().unwrap();
+    let _guard = KillOnDrop(child);
+    let mut first = String::new();
+    std::io::BufReader::new(stdout)
+        .read_line(&mut first)
+        .unwrap();
+    let url = first
+        .trim()
+        .strip_prefix("mcp-shield dashboard: ")
+        .unwrap_or_else(|| panic!("first line must announce the address: {first:?}"));
+    let rest = url
+        .strip_prefix("http://127.0.0.1:")
+        .expect("loopback address only");
+    let (port, token) = rest.split_once("/?t=").expect("address carries the key");
+    let port: u16 = port.parse().unwrap();
+    assert_eq!(token.len(), 48, "192-bit key, hex encoded");
+    // The reader above is gone, so the dashboard's stdout is now a closed
+    // pipe: it must keep serving regardless.
+    let host = format!("127.0.0.1:{port}");
+
+    // The page shell is static and carries neither data nor the key.
+    let (status, head, body) = http(port, &format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n"));
+    assert_eq!(status, 200);
+    assert!(head.contains("Content-Security-Policy: default-src 'none'"));
+    assert!(head.contains("X-Frame-Options: DENY"));
+    assert!(!body.contains(token) && !body.contains("run_sql"));
+
+    // Data needs the key...
+    let (status, _, body) = http(
+        port,
+        &format!("GET /api/state HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+    );
+    assert_eq!(status, 403);
+    assert!(!body.contains("run_sql"));
+    let (status, _, _) = http(
+        port,
+        &format!(
+            "GET /api/state HTTP/1.1\r\nHost: {host}\r\nX-Shield-Token: {}\r\n\r\n",
+            "0".repeat(48)
+        ),
+    );
+    assert_eq!(status, 403);
+    // ...the right Host (DNS rebinding) and no foreign Origin...
+    let (status, _, _) = http(
+        port,
+        &format!("GET /api/state HTTP/1.1\r\nHost: evil.example:{port}\r\nX-Shield-Token: {token}\r\n\r\n"),
+    );
+    assert_eq!(status, 403);
+    let (status, _, _) = http(
+        port,
+        &format!("GET /api/state HTTP/1.1\r\nHost: {host}\r\nOrigin: https://evil.example\r\nX-Shield-Token: {token}\r\n\r\n"),
+    );
+    assert_eq!(status, 403);
+    // ...and nothing can be changed through it, even with the key.
+    for (method, path) in [
+        ("POST", "/api/state"),
+        ("POST", "/api/approve"),
+        ("PUT", "/api/policy"),
+        ("DELETE", "/api/state"),
+    ] {
+        let (status, _, _) = http(
+            port,
+            &format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nX-Shield-Token: {token}\r\nContent-Length: 0\r\n\r\n"),
+        );
+        assert_eq!(status, 405, "{method} {path} must be refused");
+    }
+    let (status, _, _) = http(
+        port,
+        &format!("GET /api/approve HTTP/1.1\r\nHost: {host}\r\nX-Shield-Token: {token}\r\n\r\n"),
+    );
+    assert_eq!(status, 404);
+
+    let (status, _, body) = http(
+        port,
+        &format!("GET /api/state HTTP/1.1\r\nHost: {host}\r\nX-Shield-Token: {token}\r\n\r\n"),
+    );
+    assert_eq!(status, 200);
+    let state: Value = serde_json::from_str(&body).expect("state is JSON");
+    assert_eq!(state["protection"]["grade"], "CRITICAL");
+    let server = &state["protection"]["clients"][0]["servers"][0];
+    assert_eq!(server["name"], "github");
+    assert_eq!(server["status"], "exposed");
+    assert_eq!(server["secrets"][0]["location"], "env:GITHUB_TOKEN");
+    assert_eq!(state["activity"]["total"]["blocked"], 1);
+    let events = state["activity"]["events"].as_array().unwrap();
+    let block = events
+        .iter()
+        .find(|e| e["category"] == "blocked")
+        .expect("the blocked call is listed");
+    assert_eq!(block["title"], "run_sql");
+    assert_eq!(block["rule"], "DESTRUCTIVE_SQL");
+    assert_eq!(block["server"], "itest");
+    assert!(
+        !body.contains(secret) && !body.contains(&secret[..8]),
+        "the page must never receive secret values or previews"
+    );
+    drop(_guard);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Started with no arguments by something that is not a person at a terminal
+/// (a script, an agent), the program prints help instead of opening a browser.
+#[test]
+fn bare_launch_without_a_terminal_prints_help() {
+    let home = temp_home("bare");
+    let out = Command::new(exe())
+        .env("MCP_SHIELD_HOME", &home)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("dashboard") && stdout.contains("Usage"));
+    assert!(!stdout.contains("http://127.0.0.1"));
+    let _ = std::fs::remove_dir_all(&home);
+}

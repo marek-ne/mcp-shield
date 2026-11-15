@@ -6,10 +6,11 @@ use std::path::Path;
 
 use anyhow::Result;
 
-struct Check {
-    name: String,
-    ok: bool,
-    detail: String,
+#[derive(Debug, Clone)]
+pub struct Check {
+    pub name: String,
+    pub ok: bool,
+    pub detail: String,
 }
 
 #[derive(serde::Serialize)]
@@ -18,7 +19,9 @@ struct DoctorReport {
     checks: Vec<(String, bool, String)>,
 }
 
-pub fn run_doctor(json_output: bool) -> Result<i32> {
+/// Run every health check and return the results without printing (shared by
+/// `doctor` and the dashboard's Health panel).
+pub fn collect_checks() -> Vec<Check> {
     let mut checks: Vec<Check> = Vec::new();
     let exe = std::env::current_exe().ok();
 
@@ -229,7 +232,11 @@ pub fn run_doctor(json_output: bool) -> Result<i32> {
             }
         ),
     });
+    checks
+}
 
+pub fn run_doctor(json_output: bool) -> Result<i32> {
+    let checks = collect_checks();
     let all_ok = checks.iter().all(|c| c.ok);
     if json_output {
         let report = DoctorReport {

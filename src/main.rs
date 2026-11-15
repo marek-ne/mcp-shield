@@ -17,11 +17,29 @@ async fn main() {
 
 async fn dispatch(cli: mcp_shield::cli::Cli) -> anyhow::Result<i32> {
     use mcp_shield::cli::Commands;
-    match cli.command {
+    let Some(command) = cli.command else {
+        // Double-clicking the program (or typing just `mcp-shield`) opens the
+        // dashboard. A non-interactive caller gets the help text instead, so
+        // a script or an agent never pops a browser window by accident.
+        use std::io::IsTerminal;
+        if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+            return mcp_shield::dashboard::run(false, 0).await;
+        }
+        use clap::CommandFactory;
+        mcp_shield::cli::Cli::command().print_help()?;
+        return Ok(2);
+    };
+    match command {
         Commands::Audit {
             json,
             fail_on_critical,
-        } => Ok(mcp_shield::config::run_audit(json, fail_on_critical)?),
+            html,
+        } => Ok(mcp_shield::config::run_audit(
+            json,
+            fail_on_critical,
+            html.as_deref(),
+        )?),
+        Commands::Dashboard { no_open, port } => mcp_shield::dashboard::run(no_open, port).await,
         Commands::Log { verbose } => mcp_shield::audit::print_log(verbose),
         Commands::Wrap { target, dry_run } => Ok(mcp_shield::config::run_wrap(&target, dry_run)?),
         Commands::Unwrap => Ok(mcp_shield::config::run_unwrap()?),
