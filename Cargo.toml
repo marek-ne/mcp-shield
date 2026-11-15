@@ -7,7 +7,7 @@ license = "MIT"
 repository = "https://github.com/marek-ne/mcp-shield"
 homepage = "https://github.com/marek-ne/mcp-shield"
 documentation = "https://github.com/marek-ne/mcp-shield#readme"
-exclude = ["testenv"]
+exclude = ["testenv", "assets"]
 
 [dependencies]
 tokio = { version = "1.44", features = ["full"] }

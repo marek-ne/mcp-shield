@@ -1,10 +1,41 @@
-# mcp-shield
+<p align="center">
+  <img src="assets/logo.svg" width="88" height="88" alt="mcp-shield logo">
+</p>
 
-**Enterprise-grade, local-first security shim for MCP (Model Context Protocol) tool servers.**
+<h1 align="center">mcp-shield</h1>
 
-[![CI](https://github.com/marek-ne/mcp-shield/actions/workflows/ci.yml/badge.svg)](https://github.com/marek-ne/mcp-shield/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-0.3.4-blue)](CHANGELOG.md)
+<p align="center">
+  <b>Local-first security for the MCP servers your AI agents run.</b><br>
+  Keeps API keys out of config files, stops destructive tool calls, redacts leaked secrets<br>
+  and records every decision. One binary, no daemon, fully reversible.
+</p>
+
+<p align="center">
+  <a href="https://github.com/marek-ne/mcp-shield/actions/workflows/ci.yml"><img src="https://github.com/marek-ne/mcp-shield/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.3.4-2f5bea" alt="Version 0.3.4"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2f5bea" alt="License: MIT"></a>
+  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-5d6672" alt="Windows, macOS, Linux">
+  <img src="https://img.shields.io/badge/built%20with-Rust-b7410e?logo=rust&logoColor=white" alt="Built with Rust">
+  <img src="https://img.shields.io/badge/telemetry-none-16794a" alt="No telemetry">
+</p>
+
+<p align="center">
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="#what-it-does">What it does</a> ·
+  <a href="#see-it">Screenshots</a> ·
+  <a href="#commands">Commands</a> ·
+  <a href="#security-properties">Security properties</a> ·
+  <a href="CHANGELOG.md">Changelog</a>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/dashboard-dark.png">
+    <img src="assets/dashboard-light.png" width="920" alt="The mcp-shield dashboard: every MCP server protected, with today's blocked calls, approval requests and redacted secrets">
+  </picture>
+</p>
+
+## Why
 
 Desktop AI agents (Claude Code, Claude Desktop, Windsurf, **VS Code**,
 **Kimi Code**, **Meta Muse Code**, Antigravity/Gemini) spawn local MCP servers over
@@ -15,6 +46,76 @@ this traffic; EDR sees processes, not intent. `mcp-shield` closes the gap as a
 background daemon.
 
 One binary. Sub-millisecond enforcement. Fully reversible.
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="assets/icons/key.svg" width="28" height="28" alt=""><br>
+      <b>Secrets leave the config files</b><br>
+      <code>wrap</code> moves plaintext API keys into the OS credential store and leaves placeholders behind. Real values are injected only when a server starts.
+    </td>
+    <td width="50%" valign="top">
+      <img src="assets/icons/guard.svg" width="28" height="28" alt=""><br>
+      <b>Destructive calls are stopped</b><br>
+      <code>DROP TABLE</code>, <code>rm -rf</code>, reads of <code>~/.ssh</code> and friends are blocked by deterministic rules before they reach the server.
+    </td>
+  </tr>
+  <tr>
+    <td valign="top">
+      <img src="assets/icons/redact.svg" width="28" height="28" alt=""><br>
+      <b>Leaked secrets never reach the model</b><br>
+      Tokens, keys, card numbers and IBANs in tool output are redacted before the agent sees them.
+    </td>
+    <td valign="top">
+      <img src="assets/icons/approve.svg" width="28" height="28" alt=""><br>
+      <b>Risky actions ask you first</b><br>
+      A native OS dialog shows the server, tool, rule and arguments. No answer in 30 seconds means no.
+    </td>
+  </tr>
+  <tr>
+    <td valign="top">
+      <img src="assets/icons/log.svg" width="28" height="28" alt=""><br>
+      <b>Tamper-evident audit trail</b><br>
+      Every decision goes to an append-only, hash-chained, HMAC-keyed log on your machine.
+    </td>
+    <td valign="top">
+      <img src="assets/icons/dashboard.svg" width="28" height="28" alt=""><br>
+      <b>See what your agents did</b><br>
+      A local read-only dashboard and a shareable HTML audit report. Nothing leaves the machine.
+    </td>
+  </tr>
+  <tr>
+    <td valign="top">
+      <img src="assets/icons/fast.svg" width="28" height="28" alt=""><br>
+      <b>Too fast to notice</b><br>
+      p99 overhead around 0.75 ms per tool call and about 2.5 MB of memory.
+    </td>
+    <td valign="top">
+      <img src="assets/icons/undo.svg" width="28" height="28" alt=""><br>
+      <b>Fully reversible</b><br>
+      <code>unwrap</code> restores every config from its encrypted backup and removes the stored secrets. No admin rights, no drivers.
+    </td>
+  </tr>
+</table>
+
+## See it
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="assets/approval-dialog.png" alt="Approval dialog showing server, tool, the rule that fired and the arguments, with Deny as the default button"><br>
+      <b>Approval dialog.</b> Risky calls wait for you. Deny is the default, and the window denies by itself when the countdown ends.
+    </td>
+    <td width="50%" valign="top">
+      <img src="assets/audit-report.png" alt="HTML audit report listing each MCP server, its status and where plaintext credentials are stored"><br>
+      <b>Audit report.</b> <code>mcp-shield audit --html report.html</code> shows where credentials sit before you wrap. It never contains their values.
+    </td>
+  </tr>
+</table>
+
+Screenshots use the planted fake secrets from [`testenv/`](testenv).
+
+The built-in self-test proves the controls on your own machine:
 
 ```text
 $ mcp-shield verify
@@ -147,11 +248,37 @@ Two things can surface:
 
 1. When an agent attempts a risky but allowed action (`UPDATE` SQL,
    `git push --force`, network egress, or any write after fetching untrusted
-   external content), a native OS dialog asks for approval. It shows the exact
-   tool and arguments, and **denies automatically after 30 s**.
+   external content), a native OS dialog asks for approval. It shows the
+   server, the tool, the rule that fired and the arguments, and **denies
+   automatically after 30 s**. Deny is the default button, and closing the
+   window denies.
 2. Blocked attempts produce a visible `[mcp-shield] BLOCKED (<rule>)` error
    inside the agent's tool result. The agent handles it and continues; your MCP
-   session does not break.
+   session does not break. You also get a desktop notification naming the tool
+   and the rule (at most one every 15 s; `MCP_SHIELD_NOTIFY=off` disables it).
+
+**`mcp-shield dashboard`** — a status page in your browser. Running
+`mcp-shield` with no arguments (or double-clicking the program) opens it too.
+
+It shows:
+
+- whether each AI client's MCP servers are protected, ungoverned or still
+  holding plaintext credentials
+- today's numbers: requests checked, blocked, approval requests, secrets
+  redacted, server alerts
+- a live activity list with the rule behind every block
+- a 7-day chart and the `doctor` health checks
+
+The page is **read-only by design**. It is served from `127.0.0.1` on a random
+port, needs the one-time key in the printed link, and has no endpoint that can
+approve a call, edit the policy or unwrap a config: the agent being governed
+can reach localhost too, so those actions stay in the OS dialog and the CLI.
+It is not a background service; it stops on Ctrl-C or after 10 minutes without
+a viewer, and enforcement never depends on it.
+
+**`mcp-shield audit --html report.html`** — the same audit as a single
+self-contained HTML file for a ticket or a security review. It lists where
+credentials are stored, never their values.
 
 **`mcp-shield verify`** — 60 seconds, changes nothing (it uses its own mock
 server). Prints the 12-check Pass/Fail table from the top of this README so you
@@ -181,6 +308,8 @@ remaining state. Nothing else was ever installed.
 | `mcp-shield doctor [--json]` | Operational health: secret store, policy signature, audit keying, config drift, HITL helper (`--json` for MDM polling) |
 | `mcp-shield log [--verbose]` | "What did my agent do today?": blocks, prompts, redactions from the audit log, in plain language |
 | `mcp-shield audit --fail-on-critical` | Exit 1 on CRITICAL — gates CI/MDM compliance checks |
+| `mcp-shield audit --html <file>` | Also write the audit as a self-contained HTML report (no secret values) |
+| `mcp-shield dashboard [--no-open] [--port <n>]` | Local read-only status page: protection per client, live activity, health. Also what a bare `mcp-shield` opens |
 
 ## Client coverage — built-in vs. automatic
 
@@ -258,6 +387,11 @@ no probabilistic answers to audit against.
   tilde-relative, and CWD-relative paths are canonicalized before rule matching;
   aggregator tool prefixes (`github__read_file`) are stripped; `id:null`
   tool calls are rejected with `-32600` (Invariant-labs-style confusion).
+- **Viewing never loosens**: the dashboard is loopback-only, key-gated,
+  `GET`-only and checks `Host`/`Origin`; approvals exist only in the native OS
+  dialog. Everything shown to a human (dialog, notification, dashboard, HTML
+  report) has control characters and bidirectional overrides removed and is
+  rendered as text, never as markup.
 - See [SECURITY.md](SECURITY.md) for the vulnerability disclosure policy.
 
 ## Configuration
@@ -270,13 +404,16 @@ HITL-prompt rules, taint sources/escalation. Redistribute via MDM or GitOps.
 | `MCP_SHIELD_HOME` | State directory (default `~/.mcp-shield`) |
 | `MCP_SHIELD_CONFIG_HOME` | Override home root used for IDE config discovery (tests/demos) |
 | `MCP_SHIELD_HITL` | `interactive` (default) / `auto-deny`; `auto-allow` only works when the signed policy sets `allow_headless_hitl_override` |
+| `MCP_SHIELD_NOTIFY` | `off` disables the desktop notification on a block (it is always off in headless `MCP_SHIELD_HITL` modes) |
 | `MCP_SHIELD_VAULT_PASSWORD` | Passphrase for the encrypted vault fallback |
 
 ## Testing
 
-- **Unit + integration:** `cargo test` — 49 unit tests (policy, redactor, audit
-  chain, vault, canonicalization) + 8 end-to-end tests that spawn the real
-  binary and drive attacks through real stdio pipes.
+- **Unit + integration:** `cargo test` — 68 unit tests (policy, redactor, audit
+  chain, vault, canonicalization, dashboard, dialog payload) + 11 end-to-end
+  tests that spawn the real binary and drive attacks through real stdio pipes.
+  Two more open a real approval window and raise a real notification; they
+  run only on request: `cargo test -- --ignored real_`.
 - **Self-test:** `mcp-shield verify` (see the table above).
 - **Demo environment:** `testenv/` with planted-secret fixtures and
   `run-demo.sh`.
