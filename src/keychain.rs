@@ -40,17 +40,29 @@ pub fn rand_bytes<const N: usize>() -> [u8; N] {
 
 /// Get (or create) a CSPRNG key stored in the secret store under `account`.
 /// Used for the audit HMAC key, the policy signing key, and backup encryption.
+///
+/// A key is created only when the store says there is none. Any other read
+/// failure (store busy or full, wrong vault password) returns `None`: writing
+/// a fresh key at that point would replace the real one, which invalidates
+/// every policy signature and audit MAC made with it.
 pub fn stored_random_key(store: &dyn SecretStore, account: &str) -> Option<[u8; 32]> {
-    if let Ok(hex) = store.get(account) {
-        if let Some(bytes) = crate::audit::hex_decode(&hex) {
-            if let Ok(key) = <[u8; 32]>::try_from(bytes.as_slice()) {
+    match store.get(account) {
+        Ok(hex) => {
+            if let Some(key) = decode_key(&hex) {
                 return Some(key);
             }
         }
+        Err(StoreError::NotFound) => {}
+        Err(_) => return None,
     }
     let key: [u8; 32] = rand_bytes();
     store.set(account, &crate::audit::hex_encode(&key)).ok()?;
     Some(key)
+}
+
+fn decode_key(hex: &str) -> Option<[u8; 32]> {
+    let bytes = crate::audit::hex_decode(hex)?;
+    <[u8; 32]>::try_from(bytes.as_slice()).ok()
 }
 
 /// ed25519 policy-signing key, held in the secret store (or MDM-provisioned
@@ -91,7 +103,7 @@ fn keyring_err(e: keyring::Error) -> StoreError {
             "{what} exceeds the OS credential store limit ({limit} bytes; \
              Windows Credential Manager caps around 2560). Store large secrets \
              (e.g. PEM keys) in the encrypted file vault instead: set \
-             MCP_SHIELD_VAULT_PASSWORD so mcp-shield falls back to it"
+             MCP_SHIELD_STORE=vault and MCP_SHIELD_VAULT_PASSWORD"
         )),
         other => StoreError::Backend(format!("{other:?}")),
     }
@@ -114,7 +126,12 @@ impl FileVault {
                 "{VAULT_ENV_PASSWORD} is not set; required for the encrypted file vault fallback"
             ))
         })?;
-        let dir = shield_home().join("vault");
+        Self::open_at(&shield_home(), &password)
+    }
+
+    /// Open the vault kept under `home` (`<home>/vault`) with `password`.
+    pub fn open_at(home: &std::path::Path, password: &str) -> Result<Self, StoreError> {
+        let dir = home.join("vault");
         let entries_dir = dir.join("entries");
         crate::util::ensure_private_dir(&entries_dir)
             .map_err(|e| StoreError::Vault(format!("cannot create vault dir: {e}")))?;
@@ -210,8 +227,32 @@ impl SecretStore for FileVault {
     }
 }
 
+const STORE_ENV: &str = "MCP_SHIELD_STORE";
+
+/// `MCP_SHIELD_STORE=vault` selects the encrypted file vault outright, without
+/// touching the OS keychain. Unset (or `auto`) keeps the default: OS keychain,
+/// vault only when the keychain is unavailable. Anything else is refused
+/// rather than guessed at.
+fn vault_forced(choice: Option<&str>) -> anyhow::Result<bool> {
+    match choice.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") | Some("auto") => Ok(false),
+        Some("vault") => Ok(true),
+        Some(other) => Err(anyhow::anyhow!(
+            "{STORE_ENV}={other} is not recognised; use `vault` or `auto`"
+        )),
+    }
+}
+
 /// Probe the OS Keychain; fall back to the encrypted vault when unavailable.
 pub fn open_store() -> anyhow::Result<Box<dyn SecretStore>> {
+    if cfg!(test) {
+        // Unit tests must never read or write the secret store of the machine
+        // they run on; they use in-memory stores or a vault in a temp dir.
+        anyhow::bail!("the secret store is not available to unit tests");
+    }
+    if vault_forced(std::env::var(STORE_ENV).ok().as_deref())? {
+        return Ok(Box::new(FileVault::open()?));
+    }
     match probe_keychain() {
         Ok(()) => Ok(Box::new(KeychainStore)),
         Err(probe_err) => {
@@ -273,19 +314,34 @@ pub fn placeholder_to_account(placeholder: &str) -> Option<String> {
 /// Get (or create) the machine-local key used to encrypt `wrap` backups at
 /// rest, so plaintext secrets never survive on disk next to the config.
 /// The key itself lives in the secret store — never on disk.
+///
+/// Created only when the store says there is none: any other read failure is
+/// returned, because a replacement key could not open the backups that exist.
 pub fn backup_key(store: &dyn SecretStore) -> Result<[u8; 32], StoreError> {
-    const ACCOUNT: &str = "__backup_key__";
-    if let Ok(hex) = store.get(ACCOUNT) {
-        if let Some(bytes) = crate::audit::hex_decode(&hex) {
-            if let Ok(key) = <[u8; 32]>::try_from(bytes.as_slice()) {
+    match store.get(BACKUP_KEY_ACCOUNT) {
+        Ok(hex) => {
+            if let Some(key) = decode_key(&hex) {
                 return Ok(key);
             }
         }
+        Err(StoreError::NotFound) => {}
+        Err(e) => return Err(e),
     }
     let key: [u8; 32] = rand_bytes();
-    store.set(ACCOUNT, &crate::audit::hex_encode(&key))?;
+    store.set(BACKUP_KEY_ACCOUNT, &crate::audit::hex_encode(&key))?;
     Ok(key)
 }
+
+/// The backup key if this store already holds one. Never creates it: `unwrap`
+/// only reads, and a key made now could not open a backup made earlier.
+pub fn existing_backup_key(store: &dyn SecretStore) -> Option<[u8; 32]> {
+    store
+        .get(BACKUP_KEY_ACCOUNT)
+        .ok()
+        .and_then(|hex| decode_key(&hex))
+}
+
+const BACKUP_KEY_ACCOUNT: &str = "__backup_key__";
 
 /// Encrypt a file for at-rest backup: `nonce(12) || ciphertext`, AES-256-GCM.
 pub fn encrypt_file(key: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8>, StoreError> {
@@ -365,6 +421,44 @@ mod tests {
         std::env::remove_var("MCP_SHIELD_HOME");
         std::env::remove_var(VAULT_ENV_PASSWORD);
         std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// A store that is present but cannot be read right now (busy, full, or
+    /// opened with the wrong vault password).
+    struct UnreadableStore(std::sync::Mutex<usize>);
+    impl SecretStore for UnreadableStore {
+        fn backend_name(&self) -> &'static str {
+            "unreadable"
+        }
+        fn get(&self, _: &str) -> Result<String, StoreError> {
+            Err(StoreError::Backend("busy".to_string()))
+        }
+        fn set(&self, _: &str, _: &str) -> Result<(), StoreError> {
+            *self.0.lock().unwrap() += 1;
+            Ok(())
+        }
+        fn delete(&self, _: &str) -> Result<(), StoreError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_failed_read_never_replaces_a_key() {
+        let store = UnreadableStore(std::sync::Mutex::new(0));
+        assert!(stored_random_key(&store, "__policy_signing_key__").is_none());
+        assert!(backup_key(&store).is_err());
+        assert!(existing_backup_key(&store).is_none());
+        assert_eq!(*store.0.lock().unwrap(), 0, "nothing may be written");
+    }
+
+    #[test]
+    fn store_choice_is_explicit() {
+        assert!(!vault_forced(None).unwrap());
+        assert!(!vault_forced(Some("")).unwrap());
+        assert!(!vault_forced(Some("auto")).unwrap());
+        assert!(vault_forced(Some("vault")).unwrap());
+        assert!(vault_forced(Some(" Vault ")).unwrap());
+        assert!(vault_forced(Some("keychian")).is_err());
     }
 
     /// Guard the helper types against accidental trait drift.

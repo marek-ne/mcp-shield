@@ -293,7 +293,9 @@ can screenshot the security posture for your own records.
 - the vault, if used
 
 **Uninstalling** — `mcp-shield unwrap` restores every config from its backup
-and deletes the Keychain entries. Deleting `~/.mcp-shield/` removes all
+and deletes the Keychain entries. If a backup cannot be decrypted (the secret
+store in use is not the one `wrap` used), that config is left as it is, the
+backup is kept and `unwrap` exits 1, so it can be run again. Deleting `~/.mcp-shield/` removes all
 remaining state. Nothing else was ever installed.
 
 ## Commands
@@ -405,15 +407,19 @@ HITL-prompt rules, taint sources/escalation. Redistribute via MDM or GitOps.
 | `MCP_SHIELD_CONFIG_HOME` | Override home root used for IDE config discovery (tests/demos) |
 | `MCP_SHIELD_HITL` | `interactive` (default) / `auto-deny`; `auto-allow` only works when the signed policy sets `allow_headless_hitl_override` |
 | `MCP_SHIELD_NOTIFY` | `off` disables the desktop notification on a block (it is always off in headless `MCP_SHIELD_HITL` modes) |
-| `MCP_SHIELD_VAULT_PASSWORD` | Passphrase for the encrypted vault fallback |
+| `MCP_SHIELD_STORE` | `vault` uses the encrypted file vault instead of the OS keychain (needs `MCP_SHIELD_VAULT_PASSWORD`); unset or `auto` prefers the OS keychain |
+| `MCP_SHIELD_VAULT_PASSWORD` | Passphrase for the encrypted vault |
 
 ## Testing
 
-- **Unit + integration:** `cargo test` — 68 unit tests (policy, redactor, audit
-  chain, vault, canonicalization, dashboard, dialog payload) + 11 end-to-end
+- **Unit + integration:** `cargo test` — 73 unit tests (policy, redactor, audit
+  chain, vault, canonicalization, dashboard, dialog payload) + 12 end-to-end
   tests that spawn the real binary and drive attacks through real stdio pipes.
   Two more open a real approval window and raise a real notification; they
   run only on request: `cargo test -- --ignored real_`.
+  The suite keeps its secrets in a throwaway vault and leaves the OS keychain
+  of the machine alone; `MCP_SHIELD_TEST_OS_KEYCHAIN=1 cargo test` runs the
+  end-to-end tests against the real OS keychain instead.
 - **Self-test:** `mcp-shield verify` (see the table above).
 - **Demo environment:** `testenv/` with planted-secret fixtures and
   `run-demo.sh`.

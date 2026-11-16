@@ -116,7 +116,13 @@ pub async fn run(
             // Critical: Command inherits the parent environment by default.
             // env_clear() first so the allowlist is a restriction, not a hint.
             cmd.env_clear();
-            Some(policy.child_env_allowlist.iter().cloned().collect())
+            Some(
+                policy
+                    .child_env_allowlist
+                    .iter()
+                    .map(|name| env_name_key(name))
+                    .collect(),
+            )
         };
     for (k, v) in std::env::vars() {
         if let Some(account) = keychain::placeholder_to_account(&v) {
@@ -132,7 +138,7 @@ pub async fn run(
             }
         } else {
             if let Some(allow) = &env_allow {
-                if !allow.contains(&k) {
+                if !allow.contains(&env_name_key(&k)) {
                     continue;
                 }
             }
@@ -764,9 +770,33 @@ async fn write_host_line(host_stdout: &Arc<Mutex<tokio::io::Stdout>>, line: &str
     let _ = out.flush().await;
 }
 
+/// How an environment variable name is compared against `child_env_allowlist`.
+/// Windows treats names case-insensitively (the variable is usually spelled
+/// `Path` there), so an entry `PATH` has to match it; elsewhere names are
+/// distinct by case and are compared exactly.
+fn env_name_key(name: &str) -> String {
+    if cfg!(windows) {
+        name.to_ascii_uppercase()
+    } else {
+        name.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn env_allowlist_follows_the_platform_naming_rule() {
+        assert_eq!(env_name_key("HOME"), "HOME");
+        assert_ne!(env_name_key("PATH"), env_name_key("PATHEXT"));
+        if cfg!(windows) {
+            assert_eq!(env_name_key("Path"), env_name_key("PATH"));
+            assert_eq!(env_name_key("SystemRoot"), env_name_key("SYSTEMROOT"));
+        } else {
+            assert_ne!(env_name_key("Path"), env_name_key("PATH"));
+        }
+    }
 
     #[test]
     fn tool_error_response_is_valid_jsonrpc_with_is_error() {

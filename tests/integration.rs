@@ -42,6 +42,43 @@ fn exe() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_mcp-shield"))
 }
 
+/// The binary under test, pointed at a throwaway secret store.
+///
+/// Every spawned process uses the encrypted file vault inside its own
+/// temporary home, so running the suite leaves nothing behind in the OS
+/// keychain of the machine it runs on. Set `MCP_SHIELD_TEST_OS_KEYCHAIN=1` to
+/// exercise the real OS keychain instead.
+fn shield() -> Command {
+    let mut cmd = Command::new(exe());
+    if std::env::var_os("MCP_SHIELD_TEST_OS_KEYCHAIN").is_none() {
+        cmd.env("MCP_SHIELD_STORE", "vault");
+    }
+    cmd.env("MCP_SHIELD_VAULT_PASSWORD", TEST_VAULT_PASSWORD);
+    cmd
+}
+
+const TEST_VAULT_PASSWORD: &str = "test-pass";
+
+/// Verify the audit log written under `home` with the MAC key of the store
+/// the shim itself used. When that was the file vault in `home` (the suite
+/// default, and the fallback wherever there is no OS keychain) the key is
+/// read from there; this process's own store would hold a different one.
+fn chain_report(home: &Path) -> mcp_shield::audit::ChainReport {
+    let log = home.join("audit.jsonl");
+    if home.join("vault").is_dir() {
+        let vault = mcp_shield::keychain::FileVault::open_at(home, TEST_VAULT_PASSWORD)
+            .expect("test vault opens");
+        let hex = mcp_shield::keychain::SecretStore::get(&vault, "__audit_hmac_key__")
+            .expect("the shim must have stored an audit key");
+        let key: [u8; 32] = mcp_shield::audit::hex_decode(&hex)
+            .and_then(|bytes| bytes.try_into().ok())
+            .expect("a 32-byte audit key");
+        mcp_shield::audit::verify_chain_with_key(&log, Some(key)).expect("audit log readable")
+    } else {
+        mcp_shield::audit::verify_chain(&log).expect("audit log readable")
+    }
+}
+
 fn temp_home(name: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!("mcp-shield-it-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&p);
@@ -64,7 +101,7 @@ impl ShimSession {
     }
 
     fn start_with_home(home: PathBuf, hitl: &str) -> Self {
-        let mut child = Command::new(exe())
+        let mut child = shield()
             .args(["exec", "--server-name", "itest", "--"])
             .arg(exe())
             .arg("mock-server")
@@ -279,8 +316,7 @@ fn exec_intercepts_blocks_redacts_and_audits() {
     s.finish();
 
     // Audit log: hash chain intact, decisions & redactions recorded with latency.
-    let report =
-        mcp_shield::audit::verify_chain(&home.join("audit.jsonl")).expect("audit log readable");
+    let report = chain_report(&home);
     assert!(
         report.valid,
         "hash chain must be intact: {:?}",
@@ -312,7 +348,7 @@ fn exec_intercepts_blocks_redacts_and_audits() {
 #[test]
 fn verify_selftest_passes() {
     let home = temp_home("verify");
-    let out = Command::new(exe())
+    let out = shield()
         .arg("verify")
         .env("MCP_SHIELD_HOME", &home)
         .env("MCP_SHIELD_HITL", "auto-deny")
@@ -427,7 +463,7 @@ fn wrap_unwrap_cycle_eliminates_plaintext_secrets() {
     let cid_vscode = mcp_shield::config::config_id(&vscode_path);
     let cid_muse = mcp_shield::config::config_id(&muse_path);
 
-    let mut cmd = Command::new(exe());
+    let mut cmd = shield();
     cmd.arg("audit")
         .env("MCP_SHIELD_HOME", home.join("shield"))
         .env("MCP_SHIELD_VAULT_PASSWORD", "pw")
@@ -441,7 +477,7 @@ fn wrap_unwrap_cycle_eliminates_plaintext_secrets() {
     assert!(stdout.contains(secret.len().to_string().as_str()) || stdout.contains('…'));
 
     // wrap --target all (cursor + kimi-code + vscode fixtures)
-    let mut cmd = Command::new(exe());
+    let mut cmd = shield();
     cmd.args(["wrap", "--target", "all"])
         .env("MCP_SHIELD_HOME", home.join("shield"))
         .env("MCP_SHIELD_VAULT_PASSWORD", "pw")
@@ -544,7 +580,7 @@ fn wrap_unwrap_cycle_eliminates_plaintext_secrets() {
         .contains("mcp-shield"));
 
     // post-wrap audit: no plaintext secrets remain.
-    let mut cmd = Command::new(exe());
+    let mut cmd = shield();
     cmd.arg("audit")
         .env("MCP_SHIELD_HOME", home.join("shield"))
         .env("MCP_SHIELD_VAULT_PASSWORD", "pw")
@@ -559,7 +595,7 @@ fn wrap_unwrap_cycle_eliminates_plaintext_secrets() {
     assert!(!stdout.contains("s3kret-pass"));
 
     // unwrap restores the original config.
-    let mut cmd = Command::new(exe());
+    let mut cmd = shield();
     cmd.arg("unwrap")
         .env("MCP_SHIELD_HOME", home.join("shield"))
         .env("MCP_SHIELD_VAULT_PASSWORD", "pw");
@@ -602,10 +638,109 @@ fn wrap_unwrap_cycle_eliminates_plaintext_secrets() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// `unwrap` run against a secret store that cannot open the backup must not
+/// touch anything: writing the undecrypted backup over the config would
+/// replace a working file with ciphertext and then delete the only copy.
+#[test]
+fn unwrap_refuses_a_backup_it_cannot_decrypt() {
+    let home = temp_home("unwrapkey");
+    let cfg_dir = home.join(".kimi-code");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let config_path = cfg_dir.join("mcp.json");
+    let secret = "ghp_unwrapkey0123456789abcdef0123456789abc";
+    std::fs::write(
+        &config_path,
+        serde_json::to_string_pretty(&json!({
+            "mcpServers": {
+                "github": {
+                    "command": "npx",
+                    "args": ["-y", "@modelcontextprotocol/server-github"],
+                    "env": {"GITHUB_TOKEN": secret}
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let shield_home = home.join("shield");
+    // The vault is forced here whatever the suite default is: the test needs
+    // a store it can open with the wrong key.
+    let run = |args: &[&str], password: &str| {
+        shield()
+            .args(args)
+            .env("MCP_SHIELD_HOME", &shield_home)
+            .env("MCP_SHIELD_CONFIG_HOME", &home)
+            .env("MCP_SHIELD_STORE", "vault")
+            .env("MCP_SHIELD_VAULT_PASSWORD", password)
+            .output()
+            .unwrap()
+    };
+    let backups = || -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        for dir in std::fs::read_dir(shield_home.join("backups"))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            for file in std::fs::read_dir(dir.path())
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                found.push(file.path());
+            }
+        }
+        found
+    };
+
+    let out = run(&["wrap", "--target", "all"], "right-password");
+    assert!(
+        out.status.success(),
+        "wrap failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let wrapped = std::fs::read(&config_path).unwrap();
+    assert!(!String::from_utf8_lossy(&wrapped).contains(secret));
+    assert_eq!(backups().len(), 1, "one encrypted backup");
+
+    // Wrong key: refuse, say so, and leave every piece where it was.
+    let out = run(&["unwrap"], "wrong-password");
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert_eq!(out.status.code(), Some(1), "must report failure: {stderr}");
+    assert!(stderr.contains("cannot decrypt backup"), "{stderr}");
+    assert_eq!(
+        std::fs::read(&config_path).unwrap(),
+        wrapped,
+        "the config must be left exactly as it was"
+    );
+    assert_eq!(backups().len(), 1, "the backup must be kept");
+    assert!(
+        shield_home.join("wrap-state.json").exists(),
+        "the wrap-state must be kept so the restore can be retried"
+    );
+
+    // Right key again: the failed attempt destroyed nothing.
+    let out = run(&["unwrap"], "right-password");
+    assert!(
+        out.status.success(),
+        "unwrap failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let restored: Value = serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+    assert_eq!(
+        restored["mcpServers"]["github"]["env"]["GITHUB_TOKEN"],
+        secret
+    );
+    assert!(backups().is_empty());
+    assert!(!shield_home.join("wrap-state.json").exists());
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 #[test]
 fn audit_handles_missing_configs_gracefully() {
     let home = temp_home("empty-audit");
-    let out = Command::new(exe())
+    let out = shield()
         .arg("audit")
         .env("MCP_SHIELD_HOME", &home)
         .output()
@@ -641,7 +776,7 @@ fn policy_tamper_fails_closed() {
     std::fs::write(&policy, raw).unwrap();
 
     // Next exec must refuse to start.
-    let out = Command::new(exe())
+    let out = shield()
         .args(["exec", "--server-name", "x", "--"])
         .arg(exe())
         .arg("mock-server")
@@ -677,7 +812,7 @@ fn server_pinning_fails_closed() {
     .unwrap();
 
     // An unsigned custom --policy is refused outright (no auto-sign).
-    let out = Command::new(exe())
+    let out = shield()
         .args(["exec", "--server-name", "not-allowed", "--policy"])
         .arg(&policy_path)
         .arg("--")
@@ -698,7 +833,7 @@ fn server_pinning_fails_closed() {
     );
 
     // The admin reviews and signs it explicitly.
-    let out = Command::new(exe())
+    let out = shield()
         .args(["resign-policy", "--policy"])
         .arg(&policy_path)
         .env("MCP_SHIELD_HOME", &home)
@@ -709,7 +844,7 @@ fn server_pinning_fails_closed() {
         "resign-policy --policy must succeed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let out = Command::new(exe())
+    let out = shield()
         .args(["exec", "--server-name", "not-allowed", "--policy"])
         .arg(&policy_path)
         .arg("--")
@@ -744,7 +879,7 @@ fn child_env_allowlist_restricts_child() {
         ),
     )
     .unwrap();
-    let out = Command::new(exe())
+    let out = shield()
         .args(["resign-policy", "--policy"])
         .arg(&policy_path)
         .env("MCP_SHIELD_HOME", &home)
@@ -757,7 +892,7 @@ fn child_env_allowlist_restricts_child() {
     );
 
     // Spawn the shim directly with an extra secret in the environment.
-    let mut child = Command::new(exe())
+    let mut child = shield()
         .args(["exec", "--server-name", "envtest", "--policy"])
         .arg(&policy_path)
         .arg("--")
@@ -886,7 +1021,7 @@ fn policy_sig_deletion_fails_closed_when_modified() {
     raw.push_str("\n# attacker: hitl_enabled = false\n");
     std::fs::write(&policy, raw).unwrap();
     std::fs::remove_file(&sig).unwrap();
-    let out = Command::new(exe())
+    let out = shield()
         .args(["exec", "--server-name", "x", "--"])
         .arg(exe())
         .arg("mock-server")
@@ -905,7 +1040,7 @@ fn policy_sig_deletion_fails_closed_when_modified() {
     );
 
     // Recovery: the admin reviews and re-signs explicitly.
-    let out = Command::new(exe())
+    let out = shield()
         .arg("resign-policy")
         .env("MCP_SHIELD_HOME", &home)
         .output()
@@ -951,7 +1086,7 @@ fn audit_html_report_lists_findings_without_secret_values() {
     )
     .unwrap();
     let report = home.join("report.html");
-    let out = Command::new(exe())
+    let out = shield()
         .args(["audit", "--json", "--html"])
         .arg(&report)
         .env("MCP_SHIELD_HOME", home.join("shield"))
@@ -1042,7 +1177,7 @@ fn dashboard_is_read_only_and_token_gated() {
     assert!(is_tool_error(&blocked));
     s.finish();
 
-    let mut child = Command::new(exe())
+    let mut child = shield()
         .args(["dashboard", "--no-open"])
         .env("MCP_SHIELD_HOME", &shield_home)
         .env("MCP_SHIELD_CONFIG_HOME", &cfg_home)
@@ -1157,7 +1292,7 @@ fn dashboard_is_read_only_and_token_gated() {
 #[test]
 fn bare_launch_without_a_terminal_prints_help() {
     let home = temp_home("bare");
-    let out = Command::new(exe())
+    let out = shield()
         .env("MCP_SHIELD_HOME", &home)
         .stdin(Stdio::null())
         .output()

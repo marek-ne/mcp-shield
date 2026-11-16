@@ -21,8 +21,38 @@ versioning follows [SemVer](https://semver.org/).
 - Desktop notification when a tool call is blocked (Windows toast, macOS
   notification, `notify-send` on Linux). At most one every 15 s; off with
   `MCP_SHIELD_NOTIFY=off` and in headless `MCP_SHIELD_HITL` modes.
+- `MCP_SHIELD_STORE=vault` uses the encrypted file vault even where an OS
+  keychain is available (needs `MCP_SHIELD_VAULT_PASSWORD`). Unset or `auto`
+  keeps the default; any other value is refused.
+
+### Fixed
+
+- `unwrap` could destroy a config. When the backup could not be decrypted it
+  copied the encrypted backup over the config, reported success and deleted
+  the backup. It now leaves the config, the backup, the stored secrets and the
+  wrap-state in place, says which backup it could not open and exits 1, so
+  the restore can be repeated with the right secret store.
+- A key was regenerated whenever reading it failed, not only when it was
+  absent. A busy or full OS keychain, or a wrong vault password, could
+  therefore replace the policy signing key, the audit MAC key or the backup
+  key and invalidate everything made with the old one. Keys are now created
+  only when the store reports that none exists.
+- Proxy overhead on Windows with on-access antivirus scanning was around 4 ms
+  per governed call, which also made `verify` fail its 2 ms check. Every audit
+  event re-opened the log to read its tail; the tail is now re-read only when
+  another process has appended since. Measured on one Windows 11 machine with
+  Defender on: median overhead 4.0 ms before, 0.4 ms after.
+- `child_env_allowlist` on Windows compared names case-sensitively, so an
+  entry `PATH` did not match the variable Windows spells `Path` and the child
+  started without it. Names are compared case-insensitively on Windows, as
+  the OS does; elsewhere the comparison stays exact.
 
 ### Changed
+
+- The test suite no longer writes to the OS keychain of the machine it runs
+  on; it uses a vault in each test's temporary directory.
+  `MCP_SHIELD_TEST_OS_KEYCHAIN=1` runs the end-to-end tests against the real
+  OS keychain.
 
 - Approval dialog on Windows is now a proper window instead of a message box:
   server, tool, the rule that fired and indented arguments as separate fields,

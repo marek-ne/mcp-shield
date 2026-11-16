@@ -47,13 +47,18 @@ pub fn hex_decode(s: &str) -> Option<Vec<u8>> {
 ///
 /// Multi-process safety: every append is serialized with an atomic lock
 /// directory (mkdir is atomic on all supported platforms) and the chain head
-/// is re-read from the file tail before writing, so any number of concurrent
-/// shim processes can share one audit log without forking the chain.
+/// is re-read from the file tail whenever another writer has appended since
+/// this logger's last event, so any number of concurrent shim processes can
+/// share one audit log without forking the chain.
 pub struct AuditLogger {
     path: PathBuf,
     prev_hash: String,
     seq: u64,
     hmac_key: Option<[u8; 32]>,
+    /// Length of the log right after this logger's last append. While the
+    /// file is still that long, `prev_hash`/`seq` are its tail and need no
+    /// re-read. `None` until the first append.
+    synced_len: Option<u64>,
 }
 
 fn hmac_hex(key: &[u8; 32], data: &str) -> String {
@@ -68,6 +73,10 @@ fn hmac_hex(key: &[u8; 32], data: &str) -> String {
 /// only hash-chained (a full rewrite from genesis stays undetectable), so
 /// `verify` reports the log as UNKEYED. Never panics.
 pub fn audit_hmac_key() -> Option<[u8; 32]> {
+    if cfg!(test) {
+        // Unit tests use a fixed key rather than the machine's secret store.
+        return Some([0x5a; 32]);
+    }
     static KEY: std::sync::OnceLock<Option<[u8; 32]>> = std::sync::OnceLock::new();
     *KEY.get_or_init(|| {
         let store = crate::keychain::open_store().ok()?;
@@ -90,6 +99,7 @@ impl AuditLogger {
             prev_hash,
             seq,
             hmac_key: audit_hmac_key(),
+            synced_len: None,
         })
     }
 
@@ -101,12 +111,18 @@ impl AuditLogger {
     /// Append an event to the log. `fields` are merged into the event object.
     pub fn log(&mut self, kind: &str, fields: Map<String, Value>) -> Result<()> {
         let _guard = LockGuard::acquire(&self.path)?;
-        // Re-sync the chain head in case another process appended since we opened.
-        if let Some((hash, seq)) = read_tail(&self.path)? {
-            self.prev_hash = hash;
-            self.seq = seq;
-        }
         let mut file = OpenOptions::new().append(true).open(&self.path)?;
+        // Re-sync the chain head when another process appended since our last
+        // event (the file is no longer the length we left it at). Skipping the
+        // read otherwise matters: opening a just-modified file for reading is
+        // what on-access antivirus scanning makes slow (milliseconds per
+        // event on Windows), and this runs on every governed call.
+        if self.synced_len != Some(file.metadata()?.len()) {
+            if let Some((hash, seq)) = read_tail(&self.path)? {
+                self.prev_hash = hash;
+                self.seq = seq;
+            }
+        }
         self.seq += 1;
         let mut obj = Map::new();
         obj.insert(
@@ -130,9 +146,12 @@ impl AuditLogger {
             obj.insert("event_mac".to_string(), Value::String(hmac_hex(key, &hash)));
         }
         let line = serde_json::to_string(&obj)?;
+        // Until the write is known to be complete, the next event re-reads.
+        self.synced_len = None;
         writeln!(file, "{line}")?;
         file.flush()?;
         self.prev_hash = hash;
+        self.synced_len = file.metadata().ok().map(|m| m.len());
         Ok(())
     }
 
@@ -233,8 +252,15 @@ pub struct ChainReport {
     pub p99_latency_us: f64,
 }
 
-/// Recompute the full SHA-256 hash chain of an audit log.
+/// Recompute the full SHA-256 hash chain of an audit log, checking MACs with
+/// the key held in this machine's secret store.
 pub fn verify_chain(path: &Path) -> Result<ChainReport> {
+    verify_chain_with_key(path, audit_hmac_key())
+}
+
+/// As `verify_chain`, with the MAC key supplied by the caller (`None` checks
+/// the hash chain only).
+pub fn verify_chain_with_key(path: &Path, hmac_key: Option<[u8; 32]>) -> Result<ChainReport> {
     let f =
         File::open(path).with_context(|| format!("cannot open audit log {}", path.display()))?;
     let reader = std::io::BufReader::new(f);
@@ -247,7 +273,6 @@ pub fn verify_chain(path: &Path) -> Result<ChainReport> {
     let mut redacted = 0u64;
     let mut hitl = 0u64;
     let mut latencies: Vec<u64> = Vec::new();
-    let hmac_key = audit_hmac_key();
     let mut macs_present = 0u64;
     let mut macs_invalid = 0u64;
     // Upgrades: events written before HMAC keying existed form a legacy
@@ -553,6 +578,57 @@ mod tests {
         let report = verify_chain(&path).unwrap();
         assert!(report.valid);
         assert_eq!(report.events, 2);
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// Several shim processes append to one log. A writer skips re-reading the
+    /// tail only while nobody else has appended, so the chain must stay whole
+    /// whichever way the appends interleave.
+    #[test]
+    fn interleaved_writers_share_one_chain() {
+        let path = temp_log("interleave");
+        let mut a = AuditLogger::open(&path).unwrap();
+        let mut b = AuditLogger::open(&path).unwrap();
+        for _ in 0..5 {
+            a.log("request_decision", Map::new()).unwrap();
+            a.log("request_decision", Map::new()).unwrap();
+            b.log("heartbeat", Map::new()).unwrap();
+            b.log("heartbeat", Map::new()).unwrap();
+            a.log("request_decision", Map::new()).unwrap();
+        }
+        let report = verify_chain(&path).unwrap();
+        assert!(report.valid, "broken at {:?}", report.broken_at_seq);
+        assert_eq!(report.events, 25);
+        assert_eq!(report.macs_present, 25);
+        assert_eq!(report.macs_invalid, 0);
+
+        let mut contents = String::new();
+        File::open(&path)
+            .unwrap()
+            .read_to_string(&mut contents)
+            .unwrap();
+        let seqs: Vec<u64> = contents
+            .lines()
+            .map(|l| {
+                serde_json::from_str::<Value>(l).unwrap()["seq"]
+                    .as_u64()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(seqs, (1..=25).collect::<Vec<u64>>());
+
+        // A log cut short behind a writer's back is not silently continued
+        // from memory as if nothing happened.
+        let keep: String = contents
+            .lines()
+            .take(10)
+            .map(|l| format!("{l}\n"))
+            .collect();
+        std::fs::write(&path, keep).unwrap();
+        a.log("request_decision", Map::new()).unwrap();
+        let report = verify_chain(&path).unwrap();
+        assert!(report.valid, "broken at {:?}", report.broken_at_seq);
+        assert_eq!(report.events, 11);
         std::fs::remove_file(&path).ok();
     }
 

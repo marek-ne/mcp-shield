@@ -828,8 +828,14 @@ pub fn run_unwrap() -> Result<i32> {
     }
     let state: WrapState = serde_json::from_str(&fs::read_to_string(&state_path)?)?;
     let store = keychain::open_store();
+    // Read-only lookup: a key created now could not open a backup made earlier.
+    let backup_key = store
+        .as_ref()
+        .ok()
+        .and_then(|s| keychain::existing_backup_key(s.as_ref()));
     let mut restored = 0usize;
-    for entry in &state.entries {
+    let mut unreadable: Vec<WrapStateEntry> = Vec::new();
+    for entry in state.entries {
         let backup = PathBuf::from(&entry.backup_path);
         let config = PathBuf::from(&entry.config_path);
         if !backup.exists() {
@@ -840,17 +846,18 @@ pub fn run_unwrap() -> Result<i32> {
             );
             continue;
         }
-        // Backups are AES-256-GCM encrypted at rest; fall back to a raw copy
-        // for legacy plaintext backups written by early versions.
         let backup_bytes = fs::read(&backup)?;
-        let restored_bytes = match &store {
-            Ok(store) => match keychain::backup_key(store.as_ref())
-                .and_then(|key| keychain::decrypt_file(&key, &backup_bytes))
-            {
-                Ok(plaintext) => plaintext,
-                Err(_) => backup_bytes,
-            },
-            Err(_) => backup_bytes,
+        let Some(restored_bytes) = backup_plaintext(backup_key.as_ref(), &backup_bytes) else {
+            // Leave everything in place so the restore can be retried: the
+            // config (still wrapped and working), the backup, the stored
+            // secrets and this entry in the wrap-state.
+            eprintln!(
+                "[mcp-shield] cannot decrypt backup {}; {} was left unchanged and the backup was kept",
+                backup.display(),
+                config.display()
+            );
+            unreadable.push(entry);
+            continue;
         };
         fs::write(&config, &restored_bytes).with_context(|| {
             format!(
@@ -877,9 +884,40 @@ pub fn run_unwrap() -> Result<i32> {
             }
         }
     }
-    fs::remove_file(&state_path).ok();
-    println!("unwrap complete: {restored} config(s) restored to pre-shim state.");
-    Ok(0)
+    if unreadable.is_empty() {
+        fs::remove_file(&state_path).ok();
+        println!("unwrap complete: {restored} config(s) restored to pre-shim state.");
+        return Ok(0);
+    }
+    let left = unreadable.len();
+    let remaining = WrapState {
+        wrapped_at: state.wrapped_at,
+        entries: unreadable,
+    };
+    fs::write(&state_path, serde_json::to_string_pretty(&remaining)?)?;
+    crate::util::set_private_file(&state_path);
+    eprintln!(
+        "unwrap incomplete: {restored} config(s) restored, {left} left wrapped. The secret store in use now ({}) does not hold the key these backups were encrypted with. Run `mcp-shield unwrap` again with the store used for `wrap` (OS keychain, or the same MCP_SHIELD_VAULT_PASSWORD).",
+        match &store {
+            Ok(s) => s.backend_name(),
+            Err(_) => "none available",
+        }
+    );
+    Ok(1)
+}
+
+/// What `unwrap` may write back over a config: the decrypted backup, or the
+/// backup itself when an early version wrote it in plaintext. Bytes the key
+/// cannot open are refused; copying them over the config would replace a
+/// working file with ciphertext.
+fn backup_plaintext(key: Option<&[u8; 32]>, backup: &[u8]) -> Option<Vec<u8>> {
+    if let Some(plain) = key.and_then(|k| keychain::decrypt_file(k, backup).ok()) {
+        return Some(plain);
+    }
+    // `wrap` only rewrites configs that parse as JSON; ciphertext does not.
+    serde_json::from_slice::<Value>(backup)
+        .is_ok()
+        .then(|| backup.to_vec())
 }
 
 #[cfg(test)]
@@ -916,6 +954,32 @@ mod tests {
                 .map(|_| ())
                 .ok_or(StoreError::NotFound)
         }
+    }
+
+    #[test]
+    fn unwrap_only_writes_back_readable_backups() {
+        let original = br#"{"mcpServers": {"github": {"command": "npx"}}}"#;
+        let key = [7u8; 32];
+        let encrypted = keychain::encrypt_file(&key, original).unwrap();
+
+        // The key that made the backup opens it.
+        assert_eq!(
+            backup_plaintext(Some(&key), &encrypted).as_deref(),
+            Some(&original[..])
+        );
+        // A different key, or none, must not turn ciphertext into a "restore".
+        assert_eq!(backup_plaintext(Some(&[8u8; 32]), &encrypted), None);
+        assert_eq!(backup_plaintext(None, &encrypted), None);
+        // Plaintext backups from early versions still restore, key or not.
+        assert_eq!(
+            backup_plaintext(None, original).as_deref(),
+            Some(&original[..])
+        );
+        assert_eq!(
+            backup_plaintext(Some(&key), original).as_deref(),
+            Some(&original[..])
+        );
+        assert_eq!(backup_plaintext(Some(&key), b""), None);
     }
 
     #[test]
