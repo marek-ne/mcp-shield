@@ -661,9 +661,59 @@ fn rss_bytes(pid: u32) -> Option<u64> {
     None
 }
 
-/// macOS and other Unix: `ps -o rss=` reports the resident set size in KiB.
-#[cfg(all(unix, not(target_os = "linux")))]
+/// macOS: the physical footprint, which is the memory Activity Monitor
+/// attributes to the process. `ps` RSS counts the shared system libraries
+/// too, so a shim using a few MB of its own memory reports over 25 MB and
+/// trips the budget.
+#[cfg(target_os = "macos")]
 fn rss_bytes(pid: u32) -> Option<u64> {
+    phys_footprint(pid).or_else(|| unix_ps_rss(pid))
+}
+
+/// `rusage_info_v0` from xnu `bsd/sys/resource.h`. The physical footprint is
+/// what the budget compares against.
+#[cfg(any(target_os = "macos", test))]
+#[repr(C)]
+#[allow(dead_code)]
+struct RusageInfoV0 {
+    uuid: [u8; 16],
+    user_time: u64,
+    system_time: u64,
+    pkg_idle_wkups: u64,
+    interrupt_wkups: u64,
+    pageins: u64,
+    wired_size: u64,
+    resident_size: u64,
+    phys_footprint: u64,
+    proc_start_abstime: u64,
+    proc_exit_abstime: u64,
+}
+
+#[cfg(target_os = "macos")]
+fn phys_footprint(pid: u32) -> Option<u64> {
+    #[link(name = "proc")]
+    extern "C" {
+        fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut RusageInfoV0) -> i32;
+    }
+    unsafe {
+        let mut info: RusageInfoV0 = std::mem::zeroed();
+        // RUSAGE_INFO_V0 == 0; 0 is success.
+        if proc_pid_rusage(pid as i32, 0, &mut info) != 0 {
+            return None;
+        }
+        (info.phys_footprint > 0).then_some(info.phys_footprint)
+    }
+}
+
+/// Other Unix: `ps -o rss=` reports the resident set size in KiB. On macOS
+/// this is only the fallback for when the footprint query fails.
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn rss_bytes(pid: u32) -> Option<u64> {
+    unix_ps_rss(pid)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn unix_ps_rss(pid: u32) -> Option<u64> {
     let out = std::process::Command::new("ps")
         .args(["-o", "rss=", "-p", &pid.to_string()])
         .output()
@@ -707,4 +757,18 @@ fn rss_bytes(pid: u32) -> Option<u64> {
 #[cfg(not(any(windows, unix)))]
 fn rss_bytes(_pid: u32) -> Option<u64> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RusageInfoV0;
+
+    /// Guards the copy of xnu's `rusage_info_v0`: a wrong offset would make
+    /// the macOS memory check read some other counter.
+    #[test]
+    fn macos_footprint_struct_matches_xnu() {
+        assert_eq!(std::mem::size_of::<RusageInfoV0>(), 96);
+        assert_eq!(std::mem::offset_of!(RusageInfoV0, resident_size), 64);
+        assert_eq!(std::mem::offset_of!(RusageInfoV0, phys_footprint), 72);
+    }
 }

@@ -46,6 +46,10 @@ versioning follows [SemVer](https://semver.org/).
   entry `PATH` did not match the variable Windows spells `Path` and the child
   started without it. Names are compared case-insensitively on Windows, as
   the OS does; elsewhere the comparison stays exact.
+- `verify` on macOS read `ps` RSS, which counts the shared system libraries
+  as the process's own memory. A shim using a few MB reported 26 MB and
+  failed the 25 MB check. It now reads the physical footprint, the figure
+  Activity Monitor shows.
 
 ### Changed
 
