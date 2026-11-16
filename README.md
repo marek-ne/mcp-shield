@@ -158,10 +158,12 @@ never break.
 
 **What you need**
 
-- The single binary (~3.7 MB) from [Releases](https://github.com/marek-ne/mcp-shield/releases) — nothing else.
+- Rust (stable), to build the binary. `cargo build --release` writes
+  `target/release/mcp-shield` (`mcp-shield.exe` on Windows), about 3.7 MB.
 - **No admin/root rights.** The tool runs entirely in user space: no kernel
   drivers, no services, no background daemon, no `sudo`.
-- **No dependencies.** Not even Rust — that's only needed if you build from source.
+- **No runtime dependencies.** The binary is self-contained. Rust is only
+  needed to build it.
 - **No network access.** Everything is local-first: no telemetry, no phone-home,
   no cloud component. The only traffic ever possible is what your MCP servers
   themselves make.
@@ -177,8 +179,8 @@ never break.
 
 ## Quickstart
 
-**Install:** copy the single binary from [Releases](https://github.com/marek-ne/mcp-shield/releases)
-or build it (`cargo build --release` → `target/release/mcp-shield[-exe]`).
+**Install:** `cargo build --release`. The binary is `target/release/mcp-shield`
+(`mcp-shield.exe` on Windows).
 
 **1 — Audit (read-only, 30 s):** see what your workstation exposes.
 
