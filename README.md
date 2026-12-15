@@ -136,7 +136,7 @@ A blocked call never reaches the server. The agent gets an MCP error and the ses
 | `mcp-shield verify` | Attack and performance self-test. Fails if a call adds 2 ms or the process exceeds 25 MB. |
 | `mcp-shield doctor [--json]` | Secret store, policy signature, audit log, and dialog helper. |
 | `mcp-shield log [--verbose]` | Recent blocks, approvals, and redactions in plain language. |
-| `mcp-shield exec --server-name NAME -- COMMAND…` | The interceptor a wrapped config launches. Use it directly for a client mcp-shield does not discover. |
+| `mcp-shield exec --server-name NAME [--repo-policy FILE] -- COMMAND…` | The interceptor a wrapped config launches. Use it directly for a client mcp-shield does not discover. Without `--repo-policy`, exec uses the nearest `.mcp-shield.toml` up to the git root. |
 
 ## Security
 
@@ -146,6 +146,7 @@ A blocked call never reaches the server. The agent gets an MCP error and the ses
 - A secret that cannot be resolved aborts the server start. A dialog error or a timeout denies the call.
 - The dashboard cannot approve a call, edit the policy, or unwrap a config. Those stay in the dialog and the CLI.
 - Text shown to a person is treated as text: control characters and bidirectional overrides are removed.
+- A `.mcp-shield.toml` in the git repository can only add rules (including which tools a server may call). It cannot turn approvals off or widen the signed policy. Deleting the file returns to that policy. `verify` checks this.
 
 Report a vulnerability through [SECURITY.md](SECURITY.md). Do not open a public issue for one.
 

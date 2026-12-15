@@ -2,7 +2,8 @@
 //! microseconds against every `tools/call` / `resources/read` request.
 //! Zero ML, zero local LLM — 100% reproducible decisions.
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use regex::Regex;
@@ -34,6 +35,8 @@ pub struct PolicyFile {
     pub prompt: PromptSection,
     pub taint: TaintSection,
     pub settings: SettingsSection,
+    #[serde(default)]
+    pub tools: ToolsSection,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -81,6 +84,21 @@ pub struct SettingsSection {
     pub server_allowlist: Vec<String>,
 }
 
+/// Tool-name rules. All fields default so a signed policy from before this
+/// section still parses and behaves the same.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct ToolsSection {
+    /// Tool-name regexes: always blocked.
+    #[serde(default)]
+    pub block: Vec<String>,
+    /// Tool-name regexes: require approval. A later block still wins.
+    #[serde(default)]
+    pub prompt: Vec<String>,
+    /// If non-empty, any `tools/call` that matches none of these is blocked.
+    #[serde(default)]
+    pub allow: Vec<String>,
+}
+
 /// Default enterprise policy, written to `~/.mcp-shield/policy.toml` on first run.
 pub const DEFAULT_POLICY_TOML: &str = r#"# mcp-shield default enterprise policy (auto-generated on first run).
 # Edit and redistribute via MDM/GitOps as a signed policy bundle.
@@ -95,6 +113,8 @@ paths = [
   "/etc/shadow",
   "/etc/passwd",
   "**/.mcp-shield/**",
+  # A governed tool must not rewrite the repo overlay that tightens this policy.
+  "**/.mcp-shield.toml",
   # MCP client configs: an agent must not silently UNWRAP the shim by
   # rewriting its own server entries back to the raw command.
   "**/mcp.json",
@@ -199,6 +219,13 @@ allow_headless_hitl_override = false
 # Restrict what the child process receives / what may run (empty = inherit / allow all):
 # child_env_allowlist = ["PATH", "HOME", "LANG"]
 # server_allowlist = ["github", "postgres:postgresql://"]
+
+# Tool-name rules apply only to tools/call. Leave allow empty to permit every
+# tool that passes the rules above. block always wins over allow and prompt.
+# [tools]
+# block = []
+# prompt = []
+# allow = []
 "#;
 
 struct LabeledRegex {
@@ -224,6 +251,13 @@ pub struct PolicyEngine {
     pub signed: bool,
     pub child_env_allowlist: Vec<String>,
     pub server_allowlist: Vec<String>,
+    tool_block: Vec<Regex>,
+    tool_prompt: Vec<Regex>,
+    /// Signed-policy allowlist. `None` means no tool-name restriction.
+    tool_allow: Option<Vec<Regex>>,
+    /// Repo-policy per-server allowlist. A tool must match this and
+    /// `tool_allow` when both are set (intersection).
+    server_tool_allow: Option<Vec<Regex>>,
     sql_tools: Regex,
     shell_tools: Regex,
     delete_requires_where: bool,
@@ -256,6 +290,47 @@ fn compile_all(kind: &str, patterns: &[String]) -> Result<Vec<Regex>> {
             Regex::new(p).with_context(|| format!("invalid {kind} policy regex #{i}: {p}"))
         })
         .collect()
+}
+
+fn compile_tool_allow(patterns: &[String]) -> Result<Option<Vec<Regex>>> {
+    if patterns.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(compile_all("tool allow", patterns)?))
+    }
+}
+
+/// Same boundary wrapping `compile` uses for taint names: a short verb matches
+/// a whole segment, so "search" does not match inside "research".
+fn compile_boundary(kind: &str, patterns: &[String]) -> Result<Vec<Regex>> {
+    patterns
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let core = p.trim_start_matches("(?i)");
+            Regex::new(&format!("(?i)(^|[^a-z])(?:{core})($|[^a-z])"))
+                .with_context(|| format!("invalid {kind} regex #{i}: {p}"))
+        })
+        .collect()
+}
+
+fn path_glob_regex(glob: &str) -> Result<Regex> {
+    let home = dirs::home_dir()
+        .map(|h| h.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    let expanded = if let Some(rest) = glob.strip_prefix("~/") {
+        format!("{home}/{rest}")
+    } else {
+        glob.to_string()
+    };
+    Regex::new(&glob_to_regex(&expanded))
+        .with_context(|| format!("invalid blocked path glob: {glob}"))
+}
+
+fn regex_any(patterns: &[Regex], tools: &[String]) -> bool {
+    patterns
+        .iter()
+        .any(|re| tools.iter().any(|tool| re.is_match(tool)))
 }
 
 fn policy_signature_path(path: &std::path::Path) -> std::path::PathBuf {
@@ -420,6 +495,7 @@ pub const REQUIRED_DEFAULT_PATHS: &[&str] = &[
     "/etc/shadow",
     "/etc/passwd",
     "**/.mcp-shield/**",
+    "**/.mcp-shield.toml",
     "**/mcp.json",
     "**/.mcp.json",
     "**/mcp_config.json",
@@ -474,20 +550,11 @@ impl PolicyEngine {
     }
 
     pub fn compile(file: PolicyFile) -> Result<Self> {
-        let home = dirs::home_dir()
-            .map(|h| h.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_default();
         let mut blocked_paths = Vec::new();
         for (i, glob) in file.block.paths.iter().enumerate() {
-            let expanded = if let Some(rest) = glob.strip_prefix("~/") {
-                format!("{home}/{rest}")
-            } else {
-                glob.clone()
-            };
             blocked_paths.push(LabeledRegex {
                 label: format!("blocked path '{glob}' [{i}]"),
-                re: Regex::new(&glob_to_regex(&expanded))
-                    .with_context(|| format!("invalid blocked path glob: {glob}"))?,
+                re: path_glob_regex(glob)?,
             });
         }
         Ok(PolicyEngine {
@@ -497,30 +564,14 @@ impl PolicyEngine {
             env_dump: compile_all("env_dump", &file.block.env_dump)?,
             prompt_sql: compile_all("prompt SQL", &file.prompt.sql)?,
             prompt_shell: compile_all("prompt shell", &file.prompt.shell)?,
+            tool_block: compile_all("tool block", &file.tools.block)?,
+            tool_prompt: compile_all("tool prompt", &file.tools.prompt)?,
+            tool_allow: compile_tool_allow(&file.tools.allow)?,
+            server_tool_allow: None,
             // Boundary-guarded classification: "search" must not match inside
             // "research"; short verb roots only match as whole segments.
-            taint_sources: file
-                .taint
-                .sources
-                .iter()
-                .enumerate()
-                .map(|(i, p)| {
-                    let core = p.trim_start_matches("(?i)");
-                    Regex::new(&format!("(?i)(^|[^a-z])(?:{core})($|[^a-z])"))
-                        .with_context(|| format!("invalid taint source regex #{i}: {p}"))
-                })
-                .collect::<Result<Vec<_>>>()?,
-            escalate_tools: file
-                .taint
-                .escalate_tools
-                .iter()
-                .enumerate()
-                .map(|(i, p)| {
-                    let core = p.trim_start_matches("(?i)");
-                    Regex::new(&format!("(?i)(^|[^a-z])(?:{core})($|[^a-z])"))
-                        .with_context(|| format!("invalid taint escalation regex #{i}: {p}"))
-                })
-                .collect::<Result<Vec<_>>>()?,
+            taint_sources: compile_boundary("taint source", &file.taint.sources)?,
+            escalate_tools: compile_boundary("taint escalation", &file.taint.escalate_tools)?,
             taint_block: file.taint.escalation.eq_ignore_ascii_case("block"),
             hitl_enabled: file.settings.hitl_enabled,
             hitl_timeout_secs: file.settings.hitl_timeout_secs,
@@ -553,6 +604,56 @@ impl PolicyEngine {
         self.where_re.is_match(s) && !self.trivial_where_re.is_match(s)
     }
 
+    /// Merge a tighten-only repo policy into this engine. Lists are unions.
+    /// `escalation` can only move to Block. The approval timeout takes the
+    /// minimum. A per-server `allow` applies only when `server_name` matches;
+    /// if the signed policy also has an allowlist, a tool must pass both.
+    pub fn apply_overlay(&mut self, repo: &RepoPolicy, server_name: &str) -> Result<()> {
+        for (i, glob) in repo.block.paths.iter().enumerate() {
+            self.blocked_paths.push(LabeledRegex {
+                label: format!("repo blocked path '{glob}' [{i}]"),
+                re: path_glob_regex(glob)?,
+            });
+        }
+        self.blocked_sql
+            .extend(compile_labeled("repo blocked SQL", &repo.block.sql)?);
+        self.blocked_shell
+            .extend(compile_labeled("repo blocked shell", &repo.block.shell)?);
+        self.prompt_sql
+            .extend(compile_all("repo prompt SQL", &repo.prompt.sql)?);
+        self.prompt_shell
+            .extend(compile_all("repo prompt shell", &repo.prompt.shell)?);
+        self.tool_block
+            .extend(compile_all("repo tool block", &repo.tools.block)?);
+        self.tool_prompt
+            .extend(compile_all("repo tool prompt", &repo.tools.prompt)?);
+        self.taint_sources
+            .extend(compile_boundary("repo taint source", &repo.taint.sources)?);
+        self.escalate_tools.extend(compile_boundary(
+            "repo taint escalation",
+            &repo.taint.escalate_tools,
+        )?);
+        if repo.taint.escalation.is_some() {
+            self.taint_block = true;
+        }
+        if let Some(secs) = repo.settings.hitl_timeout_secs {
+            self.hitl_timeout_secs = self.hitl_timeout_secs.min(secs);
+        }
+        if let Some(server) = repo.servers.get(server_name) {
+            self.tool_block
+                .extend(compile_all("repo server tool block", &server.tools.block)?);
+            self.tool_prompt.extend(compile_all(
+                "repo server tool prompt",
+                &server.tools.prompt,
+            )?);
+            if !server.tools.allow.is_empty() {
+                self.server_tool_allow =
+                    Some(compile_all("repo server tool allow", &server.tools.allow)?);
+            }
+        }
+        Ok(())
+    }
+
     /// Evaluate a request. `tool_full` is the MCP tool name (aggregator
     /// prefixes are stripped automatically); `args` is the raw `arguments` object.
     pub fn evaluate(
@@ -564,6 +665,40 @@ impl PolicyEngine {
     ) -> Action {
         let tools = tool_name_candidates(tool_full);
         let bare = tools.last().cloned().unwrap_or_default();
+        let mut action = Action::Allow;
+
+        // Step 0: tool-name rules, and only for tools/call. A block returns
+        // immediately. A prompt is remembered so a later block still wins.
+        if method == "tools/call" {
+            if regex_any(&self.tool_block, &tools) {
+                return Action::Block {
+                    violation: "TOOL_BLOCKED".to_string(),
+                    reason: format!("tool '{bare}' matches a tool block rule"),
+                };
+            }
+            if let Some(allow) = &self.tool_allow {
+                if !regex_any(allow, &tools) {
+                    return Action::Block {
+                        violation: "TOOL_NOT_IN_PROFILE".to_string(),
+                        reason: format!("tool '{bare}' is not in the signed tool allowlist"),
+                    };
+                }
+            }
+            if let Some(allow) = &self.server_tool_allow {
+                if !regex_any(allow, &tools) {
+                    return Action::Block {
+                        violation: "TOOL_NOT_IN_PROFILE".to_string(),
+                        reason: format!("tool '{bare}' is not in the repo tool allowlist"),
+                    };
+                }
+            }
+            if regex_any(&self.tool_prompt, &tools) {
+                action = Action::Prompt {
+                    reason: format!("tool '{bare}' requires approval by a tool rule"),
+                };
+            }
+        }
+
         let home = dirs::home_dir()
             .map(|h| h.to_string_lossy().replace('\\', "/"))
             .unwrap_or_default();
@@ -613,8 +748,6 @@ impl PolicyEngine {
         let tool_shell = tools.iter().any(|t| self.shell_tools.is_match(t));
         let sql_ctx = tool_sql || canonical.iter().any(|s| looks_like_sql(s));
         let shell_ctx = tool_shell || (!sql_ctx && canonical.iter().any(|s| looks_like_shell(s)));
-
-        let mut action = Action::Allow;
 
         // -- 3) Destructive SQL ----------------------------------------------------
         // Statement patterns (DROP/TRUNCATE/GRANT ALL/ALTER) are matched
@@ -724,6 +857,191 @@ impl PolicyEngine {
         }
         action
     }
+}
+
+/// Tighten-only policy committed in a repository. Unknown fields are errors
+/// so a loosening knob cannot be smuggled in and ignored.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepoPolicy {
+    pub version: u32,
+    #[serde(default)]
+    pub block: RepoBlock,
+    #[serde(default)]
+    pub prompt: RepoPrompt,
+    #[serde(default)]
+    pub tools: RepoTools,
+    #[serde(default)]
+    pub taint: RepoTaint,
+    #[serde(default)]
+    pub settings: RepoSettings,
+    #[serde(default)]
+    pub servers: BTreeMap<String, RepoServer>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepoBlock {
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub sql: Vec<String>,
+    #[serde(default)]
+    pub shell: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepoPrompt {
+    #[serde(default)]
+    pub sql: Vec<String>,
+    #[serde(default)]
+    pub shell: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepoTools {
+    #[serde(default)]
+    pub block: Vec<String>,
+    #[serde(default)]
+    pub prompt: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepoTaint {
+    #[serde(default)]
+    pub sources: Vec<String>,
+    #[serde(default)]
+    pub escalate_tools: Vec<String>,
+    /// Only `"Block"` is accepted, and only as an upgrade.
+    #[serde(default)]
+    pub escalation: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepoSettings {
+    #[serde(default)]
+    pub hitl_timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepoServer {
+    #[serde(default)]
+    pub tools: RepoServerTools,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepoServerTools {
+    #[serde(default)]
+    pub allow: Vec<String>,
+    #[serde(default)]
+    pub prompt: Vec<String>,
+    #[serde(default)]
+    pub block: Vec<String>,
+}
+
+/// Parse a repo policy. Fails on unknown fields, a version other than 1, and
+/// any escalation value other than `Block`.
+pub fn parse_repo_policy(raw: &str) -> Result<RepoPolicy> {
+    let policy: RepoPolicy = toml::from_str(raw)?;
+    if policy.version != 1 {
+        anyhow::bail!("field `version` must be 1");
+    }
+    if let Some(escalation) = &policy.taint.escalation {
+        if escalation != "Block" {
+            anyhow::bail!("field `escalation` must be \"Block\" (it can only tighten)");
+        }
+    }
+    Ok(policy)
+}
+
+/// Load `path` and name that file in the error when it does not parse.
+pub fn load_repo_policy(path: &Path) -> Result<RepoPolicy> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("cannot read repo policy {}", path.display()))?;
+    parse_repo_policy(&raw).with_context(|| format!("invalid repo policy {}", path.display()))
+}
+
+/// Walk from `start` toward the filesystem root. The first `.mcp-shield.toml`
+/// wins. The walk stops at the directory that contains `.git`, at `home`, or
+/// at the root — after that directory itself has been checked.
+pub fn discover_repo_policy(start: &Path) -> Option<PathBuf> {
+    let home = dirs::home_dir();
+    discover_repo_policy_in(start, home.as_deref(), |p| p.exists())
+}
+
+fn discover_repo_policy_in(
+    start: &Path,
+    home: Option<&Path>,
+    exists: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let mut dir = start.to_path_buf();
+    loop {
+        let candidate = dir.join(".mcp-shield.toml");
+        if exists(&candidate) {
+            return Some(candidate);
+        }
+        let at_git = exists(&dir.join(".git"));
+        let at_home = home.is_some_and(|h| same_dir(&dir, h));
+        let at_root = dir.parent().is_none();
+        if at_git || at_home || at_root {
+            return None;
+        }
+        dir = dir.parent()?.to_path_buf();
+    }
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    let left = a.canonicalize().unwrap_or_else(|_| a.to_path_buf());
+    let right = b.canonicalize().unwrap_or_else(|_| b.to_path_buf());
+    if cfg!(windows) {
+        left.to_string_lossy()
+            .eq_ignore_ascii_case(&right.to_string_lossy())
+    } else {
+        left == right
+    }
+}
+
+/// Apply an explicit repo policy, or the one discovered from the process
+/// working directory. Returns `(path, sha256)` for the audit event; both are
+/// `None` when no file applies. A file that exists but does not parse aborts.
+pub fn resolve_repo_policy(
+    engine: &mut PolicyEngine,
+    explicit: Option<&Path>,
+    server_name: &str,
+) -> Result<(Option<String>, Option<String>)> {
+    let path = match explicit {
+        Some(p) => {
+            if !p.is_file() {
+                anyhow::bail!("repo policy {} does not exist", p.display());
+            }
+            p.to_path_buf()
+        }
+        None => {
+            let cwd = std::env::current_dir()
+                .context("cannot read the working directory to look for .mcp-shield.toml")?;
+            match discover_repo_policy(&cwd) {
+                Some(found) => found,
+                None => return Ok((None, None)),
+            }
+        }
+    };
+    let raw = std::fs::read_to_string(&path)
+        .with_context(|| format!("cannot read repo policy {}", path.display()))?;
+    let parsed = parse_repo_policy(&raw)
+        .with_context(|| format!("invalid repo policy {}", path.display()))?;
+    engine
+        .apply_overlay(&parsed, server_name)
+        .with_context(|| format!("invalid repo policy {}", path.display()))?;
+    Ok((
+        Some(path.display().to_string()),
+        Some(crate::audit::sha256_hex(&raw)),
+    ))
 }
 
 fn looks_like_sql(s: &str) -> bool {
@@ -1272,5 +1590,395 @@ mod tests {
             Action::Block { violation, .. } => assert_eq!(violation, "PATH_TRAVERSAL"),
             other => panic!("backslash config rewrite must be blocked, got {other:?}"),
         }
+    }
+
+    fn engine_from(src: &str) -> PolicyEngine {
+        PolicyEngine::compile(toml::from_str(src).unwrap()).unwrap()
+    }
+
+    const TOOL_POLICY: &str = r#"
+version = 1
+[block]
+paths = []
+sql = ['(?i)\bdrop\s+table\b']
+shell = []
+env_dump = []
+[prompt]
+sql = []
+shell = []
+[taint]
+sources = []
+escalate_tools = []
+escalation = "Prompt"
+[settings]
+hitl_enabled = true
+hitl_timeout_secs = 30
+sql_tools = '(?i)sql'
+shell_tools = '(?i)shell'
+delete_requires_where = false
+"#;
+
+    fn violation(action: Action) -> String {
+        match action {
+            Action::Block { violation, .. } => violation,
+            other => panic!("expected a block, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tool_allowlist_blocks_unlisted_and_matches_aggregator_prefix() {
+        let e = engine_from(&format!(
+            "{TOOL_POLICY}\n[tools]\nallow = ['^echo$', '^create_issue$']\n"
+        ));
+        let mut st = SessionState::default();
+        assert_eq!(
+            call(&e, &mut st, "echo", json!({"text": "hi"})),
+            Action::Allow
+        );
+        assert_eq!(
+            violation(call(&e, &mut st, "read_file", json!({"path": "a.txt"}))),
+            "TOOL_NOT_IN_PROFILE"
+        );
+        assert_eq!(
+            call(&e, &mut st, "github__create_issue", json!({"title": "x"})),
+            Action::Allow
+        );
+        assert_eq!(
+            violation(call(&e, &mut st, "github__delete_repo", json!({}))),
+            "TOOL_NOT_IN_PROFILE"
+        );
+        // Other methods keep their previous behaviour.
+        assert_eq!(
+            e.evaluate(
+                &mut st,
+                "resources/read",
+                "read_file",
+                &json!({"uri": "file:///tmp/notes.txt"})
+            ),
+            Action::Allow
+        );
+    }
+
+    #[test]
+    fn tool_block_beats_allow_and_prompt_and_args_block_beats_tool_prompt() {
+        let blocked = engine_from(&format!(
+            "{TOOL_POLICY}\n[tools]\nblock = ['^echo$']\nallow = ['^echo$']\nprompt = ['^echo$']\n"
+        ));
+        let mut st = SessionState::default();
+        assert_eq!(
+            violation(call(&blocked, &mut st, "echo", json!({}))),
+            "TOOL_BLOCKED"
+        );
+
+        let prompted = engine_from(&format!("{TOOL_POLICY}\n[tools]\nprompt = ['^run_sql$']\n"));
+        assert!(matches!(
+            call(&prompted, &mut st, "run_sql", json!({"query": "SELECT 1"})),
+            Action::Prompt { .. }
+        ));
+        assert_eq!(
+            violation(call(
+                &prompted,
+                &mut st,
+                "run_sql",
+                json!({"query": "DROP TABLE users"})
+            )),
+            "DESTRUCTIVE_SQL"
+        );
+    }
+
+    #[test]
+    fn policy_without_tools_section_matches_default() {
+        let marker = "\n# Tool-name rules";
+        let stripped = DEFAULT_POLICY_TOML.split(marker).next().unwrap();
+        assert!(!stripped.contains("[tools]"));
+        let old = PolicyEngine::compile(toml::from_str(stripped).unwrap()).unwrap();
+        let new = engine();
+        let samples = [
+            ("run_sql", json!({"query": "SELECT 1"})),
+            ("run_sql", json!({"query": "DROP TABLE users;"})),
+            ("run_shell", json!({"cmd": "rm -rf /"})),
+            ("echo", json!({"text": "hi"})),
+            ("write_file", json!({"path": "./.mcp-shield.toml"})),
+        ];
+        for (tool, args) in samples {
+            let mut a = SessionState::default();
+            let mut b = SessionState::default();
+            assert_eq!(
+                call(&old, &mut a, tool, args.clone()),
+                call(&new, &mut b, tool, args),
+                "{tool}"
+            );
+        }
+    }
+
+    #[test]
+    fn repo_policy_file_is_a_required_blocked_path() {
+        assert!(REQUIRED_DEFAULT_PATHS.contains(&"**/.mcp-shield.toml"));
+        let file: PolicyFile = toml::from_str(DEFAULT_POLICY_TOML).unwrap();
+        assert!(missing_security_paths(&file).is_empty());
+        assert_eq!(
+            violation(call(
+                &engine(),
+                &mut SessionState::default(),
+                "write_file",
+                json!({"path": "./.mcp-shield.toml", "content": "version = 1"})
+            )),
+            "PATH_TRAVERSAL"
+        );
+    }
+
+    #[test]
+    fn repo_policy_rejects_each_loosening_field() {
+        let fields = [
+            ("hitl_enabled", "false"),
+            ("allow_headless_hitl_override", "true"),
+            ("delete_requires_where", "false"),
+            ("child_env_allowlist", "['PATH']"),
+            ("server_allowlist", "['github']"),
+            ("sql_tools", "'sql'"),
+            ("shell_tools", "'sh'"),
+        ];
+        for (field, value) in fields {
+            let src = format!("version = 1\n\n[settings]\n{field} = {value}\n");
+            let err = parse_repo_policy(&src).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains(field), "{field} should be rejected, got {msg}");
+        }
+        let err = parse_repo_policy("version = 1\n\n[tools]\nallow = ['^echo$']\n").unwrap_err();
+        assert!(format!("{err:#}").contains("allow"));
+        let err =
+            parse_repo_policy("version = 1\n\n[taint]\nescalation = \"Prompt\"\n").unwrap_err();
+        assert!(format!("{err:#}").contains("escalation"));
+        assert!(parse_repo_policy("version = 1\n\n[taint]\nescalation = \"Block\"\n").is_ok());
+    }
+
+    fn bare_engine() -> PolicyEngine {
+        engine_from(
+            r#"
+version = 1
+[block]
+paths = []
+sql = []
+shell = []
+env_dump = []
+[prompt]
+sql = []
+shell = []
+[taint]
+sources = ["(?i)fetch"]
+escalate_tools = ["(?i)write"]
+escalation = "Prompt"
+[settings]
+hitl_enabled = true
+hitl_timeout_secs = 30
+sql_tools = '(?i)sql'
+shell_tools = '(?i)shell'
+delete_requires_where = false
+"#,
+        )
+    }
+
+    #[test]
+    fn repo_overlay_unions_lists_timeout_and_escalation() {
+        let mut e = bare_engine();
+        let repo = parse_repo_policy(
+            r#"
+version = 1
+[block]
+paths = ["**/*.pem"]
+sql = ['(?i)\bforbidden_widget\b']
+[taint]
+sources = ["(?i)customsrc"]
+escalation = "Block"
+[settings]
+hitl_timeout_secs = 15
+"#,
+        )
+        .unwrap();
+        e.apply_overlay(&repo, "github").unwrap();
+        assert_eq!(e.hitl_timeout_secs, 15);
+        let mut st = SessionState::default();
+        assert_eq!(
+            violation(call(
+                &e,
+                &mut st,
+                "read_file",
+                json!({"path": "keys/server.pem"})
+            )),
+            "PATH_TRAVERSAL"
+        );
+        assert_eq!(
+            violation(call(
+                &e,
+                &mut st,
+                "run_sql",
+                json!({"query": "select forbidden_widget"})
+            )),
+            "DESTRUCTIVE_SQL"
+        );
+        call(&e, &mut st, "customsrc", json!({}));
+        assert!(st.tainted);
+        assert_eq!(
+            violation(call(&e, &mut st, "write_file", json!({"path": "out.txt"}))),
+            "TAINTED_SESSION"
+        );
+
+        let mut shorter = bare_engine();
+        shorter.hitl_timeout_secs = 10;
+        let wider =
+            parse_repo_policy("version = 1\n\n[settings]\nhitl_timeout_secs = 30\n").unwrap();
+        shorter.apply_overlay(&wider, "github").unwrap();
+        assert_eq!(shorter.hitl_timeout_secs, 10);
+    }
+
+    fn signed_with_allow() -> PolicyEngine {
+        engine_from(
+            r#"
+version = 1
+[block]
+paths = []
+sql = []
+shell = []
+env_dump = []
+[prompt]
+sql = []
+shell = []
+[taint]
+sources = []
+escalate_tools = []
+escalation = "Prompt"
+[settings]
+hitl_enabled = true
+hitl_timeout_secs = 30
+sql_tools = '(?i)sql'
+shell_tools = '(?i)shell'
+delete_requires_where = false
+[tools]
+allow = ["^echo$", "^read_file$"]
+"#,
+        )
+    }
+
+    #[test]
+    fn per_server_allow_intersects_and_ignores_other_servers() {
+        let repo = parse_repo_policy(
+            r#"
+version = 1
+[servers.github.tools]
+allow = ["^echo$"]
+block = ["^delete_repo$"]
+prompt = ["^create_pull_request$"]
+[servers.other.tools]
+allow = ["^read_file$"]
+"#,
+        )
+        .unwrap();
+
+        let mut github = signed_with_allow();
+        github.apply_overlay(&repo, "github").unwrap();
+        let mut other = signed_with_allow();
+        other.apply_overlay(&repo, "other").unwrap();
+
+        let mut st = SessionState::default();
+        assert_eq!(call(&github, &mut st, "echo", json!({})), Action::Allow);
+        assert_eq!(
+            violation(call(&github, &mut st, "read_file", json!({}))),
+            "TOOL_NOT_IN_PROFILE"
+        );
+        assert_eq!(
+            violation(call(&github, &mut st, "delete_repo", json!({}))),
+            "TOOL_BLOCKED"
+        );
+        // Signed allow is echo|read_file, so a repo prompt for another tool
+        // still loses to the allowlist.
+        assert_eq!(
+            violation(call(&github, &mut st, "create_pull_request", json!({}))),
+            "TOOL_NOT_IN_PROFILE"
+        );
+
+        assert_eq!(call(&other, &mut st, "read_file", json!({})), Action::Allow);
+        assert_eq!(
+            violation(call(&other, &mut st, "echo", json!({}))),
+            "TOOL_NOT_IN_PROFILE"
+        );
+        assert_eq!(
+            violation(call(&other, &mut st, "delete_repo", json!({}))),
+            "TOOL_NOT_IN_PROFILE"
+        );
+
+        // No signed allowlist: the github prompt and block apply only there.
+        let rules = parse_repo_policy(
+            r#"
+version = 1
+[servers.github.tools]
+block = ["^delete_repo$"]
+prompt = ["^create_pull_request$"]
+"#,
+        )
+        .unwrap();
+        let mut prompted = bare_engine();
+        prompted.apply_overlay(&rules, "github").unwrap();
+        let mut elsewhere = bare_engine();
+        elsewhere.apply_overlay(&rules, "elsewhere").unwrap();
+        assert!(matches!(
+            call(&prompted, &mut st, "create_pull_request", json!({})),
+            Action::Prompt { .. }
+        ));
+        assert_eq!(
+            call(&elsewhere, &mut st, "create_pull_request", json!({})),
+            Action::Allow
+        );
+        assert_eq!(
+            violation(call(&prompted, &mut st, "delete_repo", json!({}))),
+            "TOOL_BLOCKED"
+        );
+        assert_eq!(
+            call(&elsewhere, &mut st, "delete_repo", json!({})),
+            Action::Allow
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_path_discovery_stops_at_git_root_and_home() {
+        let root = PathBuf::from(r"C:\repo");
+        let start = root.join("sub");
+        let policy = root.join(".mcp-shield.toml");
+        let git = root.join(".git");
+        let home = PathBuf::from(r"C:\Users\u");
+        let found = discover_repo_policy_in(&start, Some(&home), |p| p == policy || p == git);
+        assert_eq!(found.as_deref(), Some(policy.as_path()));
+
+        let above = PathBuf::from(r"C:\.mcp-shield.toml");
+        let hidden = discover_repo_policy_in(&start, Some(&home), |p| p == git || p == above);
+        assert!(hidden.is_none());
+
+        let start = home.join("proj").join("sub");
+        let at_home = home.join(".mcp-shield.toml");
+        let found = discover_repo_policy_in(&start, Some(&home), |p| p == at_home);
+        assert_eq!(found.unwrap(), at_home);
+        let above_home = PathBuf::from(r"C:\.mcp-shield.toml");
+        assert!(discover_repo_policy_in(&start, Some(&home), |p| p == above_home).is_none());
+    }
+
+    #[test]
+    fn discovers_repo_policy_from_a_subdirectory() {
+        let root = std::env::temp_dir().join(format!(
+            "mcp-shield-discover-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let policy = root.join(".mcp-shield.toml");
+        std::fs::write(&policy, "version = 1\n").unwrap();
+        let found = discover_repo_policy(&sub).expect("policy at the git root");
+        assert_eq!(found, policy);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

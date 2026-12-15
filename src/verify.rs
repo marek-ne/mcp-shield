@@ -11,6 +11,7 @@
 //!   7. Taint escalation (fetch -> write_file must be HITL-gated)
 //!   8. Audit log hash-chain integrity + latency metrics
 //!   9. RSS memory footprint < 25 MB (Windows: measured via OS APIs)
+//!  10. Repo policy cannot loosen the machine policy
 
 use std::path::Path;
 use std::process::Stdio;
@@ -34,6 +35,19 @@ struct RpcPipe {
 
 impl RpcPipe {
     async fn spawn(exe: &Path, through_shim: bool, server_name: &str) -> Result<Self> {
+        Self::spawn_in_dir(exe, through_shim, server_name, None).await
+    }
+
+    async fn spawn_in(exe: &Path, server_name: &str, dir: &Path) -> Result<Self> {
+        Self::spawn_in_dir(exe, true, server_name, Some(dir)).await
+    }
+
+    async fn spawn_in_dir(
+        exe: &Path,
+        through_shim: bool,
+        server_name: &str,
+        dir: Option<&Path>,
+    ) -> Result<Self> {
         let mut cmd = tokio::process::Command::new(exe);
         if through_shim {
             cmd.args(["exec", "--server-name", server_name, "--"]);
@@ -41,6 +55,9 @@ impl RpcPipe {
             cmd.env("MCP_SHIELD_HITL", "auto-deny");
         } else {
             cmd.arg("mock-server");
+        }
+        if let Some(dir) = dir {
+            cmd.current_dir(dir);
         }
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -462,6 +479,13 @@ pub async fn run() -> Result<i32> {
     // 9) RSS footprint of the shim process
     cases.push(memory_case(shim_rss_bytes));
 
+    // 10) A repo policy can only tighten. hitl_enabled is refused; a valid
+    //     per-server allowlist blocks a tool outside it.
+    cases.push(match repo_policy_case(&exe).await {
+        Ok(detail) => Case::ok("Repo policy cannot loosen machine policy", detail),
+        Err(e) => Case::fail("Repo policy cannot loosen machine policy", format!("{e:#}")),
+    });
+
     // -- Scorecard ---------------------------------------------------------------
     println!("{:<62} {:>6}  DETAIL", "CASE", "RESULT");
     println!("{}", "-".repeat(120));
@@ -481,6 +505,64 @@ pub async fn run() -> Result<i32> {
         println!("RESULT: SOME CHECKS FAILED — see details above.");
         Ok(1)
     }
+}
+
+async fn repo_policy_case(exe: &Path) -> Result<String> {
+    let root = std::env::temp_dir().join(format!("mcp-shield-verify-repo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let sub = root.join("sub");
+    std::fs::create_dir_all(&sub)?;
+    std::fs::create_dir_all(root.join(".git"))?;
+    let policy_path = root.join(".mcp-shield.toml");
+    std::fs::write(
+        &policy_path,
+        "version = 1\n\n[settings]\nhitl_enabled = false\n",
+    )?;
+
+    let refused = tokio::process::Command::new(exe)
+        .args(["exec", "--server-name", "verify-repo", "--"])
+        .arg(exe)
+        .arg("mock-server")
+        .current_dir(&sub)
+        .env("MCP_SHIELD_HITL", "auto-deny")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .context("spawn exec for a loosening repo policy")?;
+    let err = String::from_utf8_lossy(&refused.stderr);
+    if refused.status.success() || !err.contains("hitl_enabled") {
+        anyhow::bail!("loosening repo policy was not refused: {err}");
+    }
+
+    std::fs::write(
+        &policy_path,
+        "version = 1\n\n[servers.verify-repo.tools]\nallow = [\"^echo$\"]\n",
+    )?;
+    let mut pipe = RpcPipe::spawn_in(exe, "verify-repo", &sub).await?;
+    let read = pipe
+        .request(
+            "tools/call",
+            json!({"name": "read_file", "arguments": {"path": "notes.txt"}}),
+        )
+        .await?;
+    let echo = pipe
+        .request("tools/call", json!({"name": "echo", "arguments": {}}))
+        .await?;
+    let _ = pipe.close().await;
+    let _ = std::fs::remove_dir_all(&root);
+    let read_text = result_text(&read);
+    if !blocked(&read) || !read_text.contains("TOOL_NOT_IN_PROFILE") {
+        anyhow::bail!("read_file was not blocked with TOOL_NOT_IN_PROFILE: {read_text}");
+    }
+    if blocked(&echo) {
+        anyhow::bail!(
+            "echo is on the allowlist and must pass: {}",
+            result_text(&echo)
+        );
+    }
+    Ok("hitl_enabled refused; read_file blocked (TOOL_NOT_IN_PROFILE); echo allowed".into())
 }
 
 async fn handshake(pipe: &mut RpcPipe) -> Result<String> {

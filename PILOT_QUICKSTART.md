@@ -22,9 +22,10 @@
    shim governs each server. Re-running `audit` must show **PASS** (success
    criterion #1: 100% plaintext elimination). `--dry-run` previews everything.
 3. **`verify`** — 60-second self-test with its own mock server. Prints a
-   12-check Pass/Fail table: sub-2 ms latency, blocked path traversal
+   13-check Pass/Fail table: sub-2 ms latency, blocked path traversal
    (incl. URL-encoded), blocked destructive SQL/shell, secret redaction,
-   taint escalation, audit hash-chain integrity, <25 MB RAM.
+   taint escalation, audit hash-chain integrity, <25 MB RAM, and a repo
+   policy that cannot loosen the machine policy.
 4. **Daily use** — invisible: ~0.75 ms per call, ~2.5 MB RAM. You only see it
    when it protects you: a native approval dialog for risky actions (auto-deny
    after 30 s) or a `[mcp-shield] BLOCKED (<rule>)` message in the agent's tool

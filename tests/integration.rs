@@ -101,12 +101,20 @@ impl ShimSession {
     }
 
     fn start_with_home(home: PathBuf, hitl: &str) -> Self {
-        let mut child = shield()
-            .args(["exec", "--server-name", "itest", "--"])
+        Self::spawn(home, hitl, "itest", None)
+    }
+
+    fn spawn(home: PathBuf, hitl: &str, server: &str, dir: Option<&Path>) -> Self {
+        let mut cmd = shield();
+        cmd.args(["exec", "--server-name", server, "--"])
             .arg(exe())
             .arg("mock-server")
             .env("MCP_SHIELD_HOME", &home)
-            .env("MCP_SHIELD_HITL", hitl)
+            .env("MCP_SHIELD_HITL", hitl);
+        if let Some(dir) = dir {
+            cmd.current_dir(dir);
+        }
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -1301,5 +1309,103 @@ fn bare_launch_without_a_terminal_prints_help() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("dashboard") && stdout.contains("Usage"));
     assert!(!stdout.contains("http://127.0.0.1"));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A `.mcp-shield.toml` above the working directory can only tighten. A
+/// loosening field aborts exec; a per-server allowlist blocks other tools
+/// and is recorded on session_start.
+#[test]
+fn repo_policy_tightens_blocks_and_is_audited() {
+    let home = temp_home("repo-policy");
+    let root = home.join("proj");
+    let sub = root.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    let policy_path = root.join(".mcp-shield.toml");
+    std::fs::write(
+        &policy_path,
+        "version = 1\n\n[settings]\nhitl_enabled = false\n",
+    )
+    .unwrap();
+
+    let refused = shield()
+        .args(["exec", "--server-name", "repo-itest", "--"])
+        .arg(exe())
+        .arg("mock-server")
+        .current_dir(&sub)
+        .env("MCP_SHIELD_HOME", &home)
+        .env("MCP_SHIELD_HITL", "auto-deny")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(
+        !refused.status.success(),
+        "a loosening repo policy must abort exec"
+    );
+    let err = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        err.contains("hitl_enabled") && err.contains(".mcp-shield.toml"),
+        "refusal should name the file and the field, got {err}"
+    );
+
+    let doctor = shield()
+        .arg("doctor")
+        .current_dir(&sub)
+        .env("MCP_SHIELD_HOME", &home)
+        .output()
+        .unwrap();
+    let doctor_out = String::from_utf8_lossy(&doctor.stdout);
+    assert!(
+        doctor_out.contains("repo policy") && doctor_out.contains("hitl_enabled"),
+        "doctor should report the bad repo policy, got {doctor_out}"
+    );
+
+    let good = "version = 1\n\n[servers.repo-itest.tools]\nallow = [\"^echo$\"]\n";
+    std::fs::write(&policy_path, good).unwrap();
+    let doctor = shield()
+        .arg("doctor")
+        .current_dir(&sub)
+        .env("MCP_SHIELD_HOME", &home)
+        .output()
+        .unwrap();
+    let doctor_out = String::from_utf8_lossy(&doctor.stdout);
+    assert!(
+        doctor_out.contains("parses (tighten-only)"),
+        "doctor should accept the repo policy, got {doctor_out}"
+    );
+
+    let mut s = ShimSession::spawn(home.clone(), "auto-deny", "repo-itest", Some(&sub));
+    let blocked = s.request(
+        "tools/call",
+        tool_call("read_file", json!({"path": "notes.txt"})),
+    );
+    assert!(
+        is_tool_error(&blocked),
+        "read_file must be blocked: {blocked}"
+    );
+    assert!(
+        text(&blocked).contains("TOOL_NOT_IN_PROFILE"),
+        "block must name TOOL_NOT_IN_PROFILE: {}",
+        text(&blocked)
+    );
+    let allowed = s.request("tools/call", tool_call("echo", json!({})));
+    assert!(!is_tool_error(&allowed), "echo is allowlisted: {allowed}");
+
+    let log = std::fs::read_to_string(s.home.join("audit.jsonl")).expect("audit log");
+    let start = log
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|event| event["kind"] == "session_start")
+        .expect("session_start");
+    let path = start["repo_policy_path"].as_str().unwrap_or("");
+    assert!(path.contains(".mcp-shield.toml"), "{start}");
+    assert_eq!(
+        start["repo_policy_sha256"].as_str().unwrap_or(""),
+        mcp_shield::audit::sha256_hex(good)
+    );
+    s.finish();
     let _ = std::fs::remove_dir_all(&home);
 }

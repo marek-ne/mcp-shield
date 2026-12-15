@@ -8,6 +8,17 @@ versioning follows [SemVer](https://semver.org/).
 
 ### Added
 
+- Tool-name rules in the signed policy (`[tools] block`, `prompt`, `allow`).
+  They apply only to `tools/call`. An allowlist blocks every other tool
+  (`TOOL_NOT_IN_PROFILE`). A block (`TOOL_BLOCKED`) wins over allow and over
+  a prompt. A prompt is kept only when no later rule blocks the call.
+- `.mcp-shield.toml`, discovered from the working directory up to the git
+  root (or `--repo-policy`). It can only tighten the signed policy: extra
+  blocks, prompts, taint sources, a shorter approval timeout, and a
+  per-server tool allowlist. A loosening field or a file that does not parse
+  aborts `exec`. `session_start` records the file path and its SHA-256.
+  `doctor` reports the file it would apply. The default policy blocks writes
+  to `**/.mcp-shield.toml`.
 - `mcp-shield dashboard [--no-open] [--port <n>]` - a local status page:
   protection per AI client, today's numbers, live activity with the rule
   behind every block, a 7-day chart and the `doctor` checks. Read-only by

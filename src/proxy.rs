@@ -37,12 +37,15 @@ type SharedState = Arc<Mutex<SessionState>>;
 pub async fn run(
     server_name: String,
     policy_path: Option<PathBuf>,
+    repo_policy: Option<PathBuf>,
     command: Vec<String>,
 ) -> Result<i32> {
     if command.is_empty() {
         anyhow::bail!("exec requires a command after `--`");
     }
-    let policy = PolicyEngine::load_or_default(policy_path.as_deref())?;
+    let mut policy = PolicyEngine::load_or_default(policy_path.as_deref())?;
+    let (repo_policy_path, repo_policy_sha256) =
+        crate::policy::resolve_repo_policy(&mut policy, repo_policy.as_deref(), &server_name)?;
 
     // Server pinning: when the signed policy lists allowed servers, anything
     // else in a wrapped config is refused outright (supply-chain control).
@@ -174,6 +177,20 @@ pub async fn run(
         f.insert("child_command".into(), display_command.into());
         f.insert("child_pid".into(), child_pid.into());
         f.insert("policy_signed".into(), policy.signed.into());
+        f.insert(
+            "repo_policy_path".into(),
+            match &repo_policy_path {
+                Some(path) => path.clone().into(),
+                None => Value::Null,
+            },
+        );
+        f.insert(
+            "repo_policy_sha256".into(),
+            match &repo_policy_sha256 {
+                Some(sha) => sha.clone().into(),
+                None => Value::Null,
+            },
+        );
         f.insert(
             "child_env_mode".into(),
             if env_allow.is_some() {

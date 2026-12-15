@@ -46,8 +46,9 @@ async fn dispatch(cli: mcp_shield::cli::Cli) -> anyhow::Result<i32> {
         Commands::Exec {
             server_name,
             policy,
+            repo_policy,
             command,
-        } => mcp_shield::proxy::run(server_name, policy, command).await,
+        } => mcp_shield::proxy::run(server_name, policy, repo_policy, command).await,
         Commands::Verify => mcp_shield::verify::run().await,
         Commands::Doctor { json } => mcp_shield::doctor::run_doctor(json),
         Commands::ResignPolicy { policy } => mcp_shield::policy::resign_policy(policy),

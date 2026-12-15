@@ -219,6 +219,36 @@ pub fn collect_checks() -> Vec<Check> {
         ok: helper.0,
         detail: helper.1,
     });
+    // Repo overlay discovered the same way `exec` does, from this process's
+    // working directory. A file that does not parse is a failure: exec would
+    // refuse to start.
+    match std::env::current_dir() {
+        Err(e) => checks.push(Check {
+            name: "repo policy".into(),
+            ok: false,
+            detail: format!("cannot read the working directory: {e}"),
+        }),
+        Ok(cwd) => match crate::policy::discover_repo_policy(&cwd) {
+            None => checks.push(Check {
+                name: "repo policy".into(),
+                ok: true,
+                detail: "none applies from this directory".into(),
+            }),
+            Some(path) => match crate::policy::load_repo_policy(&path) {
+                Ok(_) => checks.push(Check {
+                    name: "repo policy".into(),
+                    ok: true,
+                    detail: format!("{} parses (tighten-only)", path.display()),
+                }),
+                Err(e) => checks.push(Check {
+                    name: "repo policy".into(),
+                    ok: false,
+                    detail: format!("{e:#}"),
+                }),
+            },
+        },
+    }
+
     let env_mode = std::env::var("MCP_SHIELD_HITL").unwrap_or_else(|_| "interactive".into());
     checks.push(Check {
         name: "HITL env override".into(),

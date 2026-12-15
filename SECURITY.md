@@ -43,6 +43,19 @@ Hardening ideas and defense-in-depth suggestions are welcome as regular issues.
 - fix or mitigation guidance for confirmed critical issues (secret leaks,
   guardrail bypasses) as fast as possible, typically within 14 days.
 
+## Repo policy
+
+A project may commit `.mcp-shield.toml`. The file is not signed. That is
+acceptable only because it can add blocks, prompts, taint sources, a shorter
+approval timeout, and per-server tool allowlists, and it cannot remove or
+weaken a rule in the signed machine policy. `hitl_enabled`,
+`allow_headless_hitl_override`, `delete_requires_where`,
+`child_env_allowlist`, `server_allowlist`, `sql_tools`, and `shell_tools`
+are not valid fields. A file that sets one of them, or that does not parse,
+stops `exec`. Deleting the file returns the process to the signed policy.
+The default policy blocks writes to `**/.mcp-shield.toml`, so a governed
+tool cannot rewrite the overlay.
+
 ## Scope note
 
 The default policy is a deliberately conservative starting point. Rule

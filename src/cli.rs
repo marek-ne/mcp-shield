@@ -69,6 +69,9 @@ pub enum Commands {
         /// Path to a policy TOML (default: ~/.mcp-shield/policy.toml)
         #[arg(long)]
         policy: Option<PathBuf>,
+        /// Tighten-only repo policy (default: discover `.mcp-shield.toml` from the working directory)
+        #[arg(long)]
+        repo_policy: Option<PathBuf>,
         /// The original MCP server command, after `--`
         #[arg(last = true, required = true)]
         command: Vec<String>,
